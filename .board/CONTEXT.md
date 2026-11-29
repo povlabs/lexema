@@ -1,0 +1,16 @@
+# Lexema context
+
+As of 2026-11-29, at `povlabs/lexema@e167801` (public repo; data in public `povlabs/lexema-data`). Product ADRs: [`.decisions/`](../.decisions/). Terms: [`.glossary/TERMS.md`](../.glossary/TERMS.md), [`LANGUAGE.md`](../.glossary/LANGUAGE.md).
+
+- What it is: Italian dictionary site (lexema.fyi), developer site (developers.lexema.fyi) and private JSON API (`https://api.lexema.fyi/v1`, `X-API-Key`), all one Worker told apart by host (ADR 0020, [README](../README.md), [DEVELOPMENT § Call the JSON API](../DEVELOPMENT.md#call-the-json-api)). lisvo is the main API consumer.
+- Ethos: source-grounded, keeps provenance, returns every valid candidate, never invents or ranks anew; grammar is deterministic. Exceptions are ruled layers beside the source (ADRs 0019, 0027, 0031–0035).
+- API (`web/worker/api/endpoints.ts`): GET `lookup`, `lemmatize`, `exists`, `inflect`, `suggest`, `nearby`, `random`; POST `lookup/batch`. `lookup` filters: `pos`, `match`, `fields`, `limit_definitions`, `mood/tense/person/gender/number`. Limits per key/plan, counted in calls ([src/api/calls.ts](../src/api/calls.ts)).
+- Senses today: each candidate (via `headword`, `form`, `form_of`, `phrase`) carries `definitions[]` (`definition`, `labels`, `examples`, nested `items`) in source order, plus `translations[]` with `definition_index` when placement can tie them to a sense (#928); the rest come as `unplaced_translations`. No sentence/context input and no sense choice exist (`web/worker/api/lookupAnswer.ts`).
+- English meanings: ADR 0035 allows one Lexema-written English meaning per sense (DB-only "generated" label). #936 added the `english_meaning` table and `meanings:batch` job; nothing generated yet and the API does not serve them (#933).
+- Data: Wiktionary (it) via Kaikki/Wiktextract, CC BY-SA 4.0 (ADR 0009); release `it-0c432803` (560,357 records) seeded from the archive in `lexema-data` (ADR 0012, [docs/IMPORT.md](../docs/IMPORT.md)); later releases apply as selected changes (monthly release PR, [docs/UPDATES.md](../docs/UPDATES.md)).
+- Stack: TypeScript, Cloudflare Workers + D1 (`DB` dictionary, read-only; `APP_DB` accounts/keys/billing via Drizzle + better-auth), R2 for source, vinext/React, Base UI + Tailwind (ADRs 0004, 0010, 0017). Stripe billing; developer sign-up `closed` ([docs/DEPLOY.md](../docs/DEPLOY.md)).
+- Deploy: merge to `main` runs the dictionary deploy, then fast-forwards `production`; Workers Builds deploys production and a Preview per branch (ADR 0018).
+- Commands: pnpm only (`pnpm install --frozen-lockfile`, `pnpm run typecheck`, `pnpm test`, `pnpm --filter @lexema/web typecheck`, `pnpm run seed:dev`). Node 24 (`.nvmrc`).
+- CI: `ci.yml` jobs `changes`, `check`, `test-web`, `d1`, `validate`, gate `ci-required`; ADR-corpus check. Shipper merges when verdicts pass (ADR 0006); `ready-for:human` holds a PR.
+- Needs Huey: CODEOWNERS `/.claude/`, `/.github/`, lefthook files; governed roots `.decisions/`, `AGENTS.md`, `.fabrika.jsonc`, `design-system-manifest.md`. Production `api-key`/`plan --remote` are Huey-only. No Cloudflare, Stripe or Anthropic keys on the box.
+- Focus now: fast taps from lisvo and returning only the sense the word has in the tapped sentence. Nothing in the repo or open issues covers either yet; agree the interface with lisvo-pm first.
