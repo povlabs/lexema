@@ -1282,7 +1282,7 @@ CREATE TABLE english_meaning (
   -- 'picked': one of the page's unplaced English translations, byte for byte,
   -- so its text is the source's (CC BY-SA, ADR 0009). 'written': the model's own.
   -- 'copied': an English Wiktionary gloss, copied by rule
-  -- `enwiktionary-meaning/v1` from the pinned Kaikki extract (ADR 0038), so
+  -- `enwiktionary-meaning/v2` from the pinned Kaikki extract (ADR 0038), so
   -- also the source's (CC BY-SA).
   origin            TEXT NOT NULL CHECK (origin IN ('picked', 'written', 'copied')),
   -- A picked or written meaning's model and prompt version; none on a copied one.

@@ -1,5 +1,5 @@
 // The pinned Kaikki extract of English Wiktionary's Italian entries that
-// rule `enwiktionary-meaning/v1` reads (ADR 0038, #933). Kaikki overwrites
+// rule `enwiktionary-meaning/v2` reads (ADR 0038, #933). Kaikki overwrites
 // its URL in place and publishes no checksum, so the job never reads the live
 // URL: it reads the archived copy in `povlabs/lexema-data`, a gzip of the
 // exact bytes downloaded, and holds both the archive and the bytes inside it

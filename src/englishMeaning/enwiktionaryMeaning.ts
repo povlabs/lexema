@@ -1,4 +1,4 @@
-// Rule `enwiktionary-meaning/v1` (ADR 0038, #933): which senses that lack
+// Rule `enwiktionary-meaning/v2` (ADR 0038, #933): which senses that lack
 // English take a *copied* meaning from the pinned extract of English
 // Wiktionary's Italian entries (src/englishMeaning/enwiktionaryExtract.ts),
 // which are offered its English as candidates, and which stay on pick-or-write.
@@ -10,8 +10,10 @@
 //   A   one Italian sense, one English sense: copy.
 //   B2  the same number, two or more, and each Italian gloss shares a word of
 //       four or more letters with the Italian synonyms or links of the English
-//       sense in the same position: copy that pairing.
-//   B1  the same number with no such corroboration; C one Italian, several
+//       sense in the same position, and that pairing also beats every crossed
+//       pairing (no crossed pairing shares more words): copy that pairing.
+//   B1  the same number with no such corroboration, or whose pairing a crossed
+//       one beats; C one Italian, several
 //       English; D several Italian, one English; E unequal counts of two or
 //       more: copy nothing, offer the English as candidates.
 //   none  no real English entry at that word and part of speech: nothing.
@@ -23,7 +25,7 @@
 
 import { MAX_ENGLISH, type MeaningSense } from "./englishMeaning.js";
 
-export const RULE_VERSION = "enwiktionary-meaning/v1";
+export const RULE_VERSION = "enwiktionary-meaning/v2";
 
 /** One English sense of the extract that carries a real gloss, as the rule reads it. */
 export interface EnglishSense {
@@ -97,10 +99,28 @@ const fits = (text: string): boolean => text !== "" && text.length <= MAX_ENGLIS
 /** The words of four or more letters in `text`, lower-cased. */
 export const longWords = (text: string): Set<string> => new Set(text.toLowerCase().match(/\p{L}{4,}/gu) ?? []);
 
-const shares = (italian: string, english: EnglishSense): boolean => {
-  const words = longWords(italian);
-  return english.corroborators.some((text) => [...longWords(text)].some((word) => words.has(word)));
+/** How many words of four or more letters the Italian gloss and the English sense's synonyms and links share. */
+export const sharedWords = (italian: string, english: EnglishSense): number => {
+  const theirs = new Set(english.corroborators.flatMap((text) => [...longWords(text)]));
+  return [...longWords(italian)].filter((word) => theirs.has(word)).length;
 };
+
+/**
+ * Whether the pairing by position is corroborated and beats every crossed
+ * pairing: each Italian gloss shares at least one word with its own English
+ * sense, and no other English sense shares more with that gloss, and no other
+ * Italian gloss shares more with that English sense (ADR 0038 rule 5, B2;
+ * Huey, 2026-12-02 23:49). Beating is "at least as many", as in the PM's
+ * proxy script (`coverage.py`): a crossed pairing that shares more words
+ * rejects the pairing, one that ties does not.
+ */
+export function pairsClearly(italian: readonly MeaningSense[], english: readonly EnglishSense[]): boolean {
+  const score = italian.map((sense) => english.map((other) => sharedWords(sense.definition.text, other)));
+  return italian.every((_, at) => {
+    const own = score[at][at];
+    return own > 0 && english.every((_, other) => other === at || (own >= score[at][other] && own >= score[other][at]));
+  });
+}
 
 export type Tier = "A" | "B2" | "B1" | "C" | "D" | "E" | "none";
 
@@ -110,7 +130,7 @@ export function tierOf(italian: readonly MeaningSense[], english: readonly Engli
   const e = english.length;
   if (e === 0) return "none";
   if (l === 1 && e === 1) return "A";
-  if (l === e) return italian.every((sense, at) => shares(sense.definition.text, english[at])) ? "B2" : "B1";
+  if (l === e) return pairsClearly(italian, english) ? "B2" : "B1";
   if (l === 1) return "C";
   if (e === 1) return "D";
   return "E";
@@ -121,8 +141,8 @@ export type ExtractNeed =
   | { kind: "copy"; tier: "A" | "B2"; english: string }
   | { kind: "candidates"; tier: Tier; candidates: readonly string[] };
 
-/** The en.wiktionary page of `word`: the page URL, no revision (Huey, 2026-12-02, ADR 0038 rule 7). */
-export const pageUrlOf = (word: string): string => `https://en.wiktionary.org/wiki/${encodeURIComponent(word.replaceAll(" ", "_"))}`;
+/** The Italian section of the en.wiktionary page of `word`: the page URL with its `#Italian` anchor, no revision (Huey, 2026-12-02, ADR 0038 rule 7). */
+export const pageUrlOf = (word: string): string => `https://en.wiktionary.org/wiki/${encodeURIComponent(word.replaceAll(" ", "_"))}#Italian`;
 
 /**
  * What the rule gives each sense of one word-and-POS group, by its place in

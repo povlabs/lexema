@@ -1,5 +1,5 @@
 // The copy step of English meanings (ADR 0038, #933): over pages read by
-// src/englishMeaning/meaningPages.ts, what rule `enwiktionary-meaning/v1`
+// src/englishMeaning/meaningPages.ts, what rule `enwiktionary-meaning/v2`
 // gives each sense, and the `copied` rows it writes. Source English placed on
 // the record still wins (ADR 0035, rule 1), and a meaning already held is
 // kept. Pure: src/englishMeaning/meaningCopyCli.ts reads the extract and the

@@ -1,5 +1,5 @@
 // `pnpm run meanings:copy` — copy English meanings from the pinned English
-// Wiktionary extract by rule `enwiktionary-meaning/v1` (ADR 0038, #933). No
+// Wiktionary extract by rule `enwiktionary-meaning/v2` (ADR 0038, #933). No
 // model is called: a copy is the rule's, and every other sense is left to the
 // pipeline agent with the extract's candidates, as the plan prints.
 //

@@ -1,5 +1,5 @@
 // The copy step of English meanings (ADR 0038, #933): rule
-// `enwiktionary-meaning/v1` reads the pinned English Wiktionary extract,
+// `enwiktionary-meaning/v2` reads the pinned English Wiktionary extract,
 // copies a clear match as a `copied` meaning with its rule, pin and page, and
 // leaves every other sense to the agent with the extract's candidates. Read
 // over the development fixture, seeded the way `pnpm run seed:dev` seeds D1,
@@ -131,6 +131,30 @@ test("each word-and-POS group is tiered by its counts, and equal counts copy onl
   assert.equal(tierOf(two, [sense("salt", ["SODIO"]), sense("salt", ["anioni"])]), "B2");
 });
 
+test("an equal-count pairing is B2 only when it also beats every crossed pairing; otherwise it goes to the agent", async () => {
+  const sale = only(await pageOf("sale"), "noun");
+  const two = sale.senses.slice(0, 2);
+  const three = sale.senses.slice(0, 3);
+  // `sostanza denominata anche cloruro di sodio…`, `composto costituito da cationi e anioni`, `buon senso`.
+  // Own pairings alone corroborate, and no crossed one shares as much: B2.
+  assert.equal(tierOf(two, [sense("salt", ["cloruro", "sodio"]), sense("salt", ["anioni"])]), "B2");
+  // The second English sense also shares `sodio` with the first Italian gloss (a row tie is not a beat), and shares
+  // `anioni` with the second: still B2 here, since the crossed pairing only ties.
+  assert.equal(tierOf(two, [sense("salt", ["sodio"]), sense("salt", ["sodio", "anioni"])]), "B2");
+  // A crossed pairing that shares more words than the own one rejects the pairing, though each own pairing corroborates.
+  assert.equal(tierOf(two, [sense("salt", ["anioni"]), sense("salt", ["cloruro", "sodio", "anioni"])]), "B1", "the first Italian gloss shares two words with the second English sense and one with its own");
+  // Same by column: the second English sense shares more with the first Italian gloss than with its own.
+  assert.equal(tierOf(two, [sense("salt", ["cloruro"]), sense("salt", ["cloruro", "sodio", "anioni"])]), "B1");
+  assert.equal(tierOf(two, [sense("salt", ["cloruro", "sodio"]), sense("salt", ["cationi", "anioni", "composto"])]), "B2");
+  // Three senses: one bad row rejects the whole group, as one uncorroborated position does.
+  assert.equal(tierOf(three, [sense("a", ["cloruro"]), sense("b", ["cationi"]), sense("c", ["senso"])]), "B2");
+  assert.equal(tierOf(three, [sense("a", ["cloruro", "cationi", "anioni"]), sense("b", ["cationi"]), sense("c", ["senso"])]), "B1");
+  // Nothing is copied from a rejected group: every sense is offered the glosses as candidates.
+  const rejected = plan([{ ...sale, senses: two }], extractOf({ "sale noun": [sense("salt", ["cloruro"]), sense("salt (cooking)", ["cloruro", "sodio", "anioni"])] }));
+  assert.deepEqual(needs(rejected.senses), ["agent B1 [salt]", "agent B1 [salt]"]);
+  assert.equal(rejected.copied.length, 0);
+});
+
 test("a clear match is copied with its rule, pin and page; a placed translation still wins", async () => {
   // andare's verb places `go` and `depart` on its first two senses; its other three have none.
   const andare = only(await pageOf("andare"), "verb");
@@ -146,7 +170,7 @@ test("a clear match is copied with its rule, pin and page; a placed translation 
   assert.deepEqual(needs(result.senses), ["source", "source", "copied B2 to belong", "copied B2 to need to be", "copied B2 to go"]);
   assert.deepEqual(
     result.copied.map((row) => [row.english, row.ruleVersion, row.extractSha256, row.sourceUrl, row.generatedAt]),
-    ["to belong", "to need to be", "to go"].map((english) => [english, RULE_VERSION, ENWIKTIONARY_EXTRACT.sha256, "https://en.wiktionary.org/wiki/andare", NOW]),
+    ["to belong", "to need to be", "to go"].map((english) => [english, RULE_VERSION, ENWIKTIONARY_EXTRACT.sha256, "https://en.wiktionary.org/wiki/andare#Italian", NOW]),
   );
 
   // Stored, the rows are `copied` with no model, prompt or batch, and nothing else is written.
@@ -162,7 +186,7 @@ test("a clear match is copied with its rule, pin and page; a placed translation 
     assert.equal(row.batch_id, null);
     assert.equal(row.rule_version, RULE_VERSION);
     assert.equal(row.extract_sha256, ENWIKTIONARY_EXTRACT.sha256);
-    assert.equal(row.source_url, "https://en.wiktionary.org/wiki/andare");
+    assert.equal(row.source_url, "https://en.wiktionary.org/wiki/andare#Italian");
   }
   assert.deepEqual(sqlite.prepare("SELECT raw_json FROM source_record_json j JOIN source_record r USING (record_id) WHERE r.word = 'andare' ORDER BY r.line_no").all(), lineBefore);
   // A held meaning is kept, and copied again by nothing.
@@ -200,11 +224,15 @@ test("every other tier goes to the agent with the cleaned glosses that fit, and 
   assert.deepEqual(counts, { "need:agent": 8, "tier:none": 5, "tier:D": 3 });
 });
 
-test("the page URL is the en.wiktionary page of the exact headword, with no revision", () => {
-  assert.equal(pageUrlOf("andare"), "https://en.wiktionary.org/wiki/andare");
-  assert.equal(pageUrlOf("città"), "https://en.wiktionary.org/wiki/citt%C3%A0");
-  assert.equal(pageUrlOf("a posto"), "https://en.wiktionary.org/wiki/a_posto");
-  assert.equal(pageUrlOf("l'altro"), "https://en.wiktionary.org/wiki/l'altro");
+test("the rule is v2: the crossed-pairing check and the #Italian anchor, as ADR 0038 records Huey's answers", () => {
+  assert.equal(RULE_VERSION, "enwiktionary-meaning/v2");
+});
+
+test("the page URL is the Italian section of the en.wiktionary page of the exact headword, with no revision", () => {
+  assert.equal(pageUrlOf("andare"), "https://en.wiktionary.org/wiki/andare#Italian");
+  assert.equal(pageUrlOf("città"), "https://en.wiktionary.org/wiki/citt%C3%A0#Italian");
+  assert.equal(pageUrlOf("a posto"), "https://en.wiktionary.org/wiki/a_posto#Italian");
+  assert.equal(pageUrlOf("l'altro"), "https://en.wiktionary.org/wiki/l'altro#Italian");
 });
 
 test("the table holds a copied row only with its rule, pin and page and no model, and a generated row only the other way", () => {
