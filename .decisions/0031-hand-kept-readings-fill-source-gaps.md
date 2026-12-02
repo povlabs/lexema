@@ -1,7 +1,7 @@
 ---
 id: 0031
 title: Lexema may keep a cited, ruled reading the source lacks, beside the source data
-status: accepted
+status: amended-in-part by [0038](0038-kaikki-enwiktionary-fills-english-meanings.md)
 date: 2026-10-09
 tags: [data, provenance]
 ---
@@ -80,3 +80,4 @@ The same comment says this needs an ADR change and that Huey approves the Italia
     Rule `it-empty-reading-variant/v2` adds one condition to `v1`: the variant is a close spelling of the empty reading's word. The test (`isCloseSpelling` in `src/italian/emptyReadingVariant.ts`) folds both words (lower case, accents dropped, hyphens, spaces and apostrophes taken out) and asks that they be at most two edits apart, an edit being one letter added, dropped or changed (Levenshtein distance). `uno` → `un` and `noto` → `nuoto` are one edit each; `stecco` → `spina` is five, `Labridi` → `pesci` six, `xiloteca` → `silografia` six, `piezomagnetismo` → `magnetostrizione` thirteen. On `it-0c432803` `v2` links 102 readings and leaves 15 links: 12 readings lead nowhere, and `junior` and `astrarre` keep one of their two variants. The [report](../reports/2026-10-18-empty-reading-variants.md) and the pull request list every kept and dropped reading.
   - **C: how it is served.** A lookup and a batch lookup give a record on the list a lemma link to each variant, at the `{{-var-}}` line that names it (`src/lookup/variantLinks.ts`), so the page reads it as a form of that word, as it reads a record whose gloss says "variante di". The link is read when the page is built and never stored, as [ADR 0012](0012-archive-is-the-release-seed.md) binds for rule-built facts: no row is written, and a record a later release changes has another digest and no link. Changing what the rule links is a new version and a new ruling.
   - Neither part edits `source_record_json` or any imported row, and the page shows no mark of either ([ADR 0016](0016-page-shows-no-origin-marks.md)). B, the whole class of readings with no definition, is not ruled.
+- **English glosses may be copied as a sense's English meaning (2026-12-02).** [ADR 0038](0038-kaikki-enwiktionary-fills-english-meanings.md) narrows this record's line that "English glosses are never copied" to hand-kept Italian definitions: those stay Lexema's paraphrase of a cited revision, never a paste from en.wiktionary. An English meaning beside an Italian sense the dictionary already has may be copied under ADR 0038's rules. Everything else in this record holds.
