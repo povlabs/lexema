@@ -1,0 +1,279 @@
+// The copy step of English meanings (ADR 0038, #933): rule
+// `enwiktionary-meaning/v1` reads the pinned English Wiktionary extract,
+// copies a clear match as a `copied` meaning with its rule, pin and page, and
+// leaves every other sense to the agent with the extract's candidates. Read
+// over the development fixture, seeded the way `pnpm run seed:dev` seeds D1,
+// against a small extract written here and pinned to its own bytes.
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { after, before, test } from "node:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { gzipSync } from "node:zlib";
+import { ENWIKTIONARY_EXTRACT, extractArchive, extractRecords, type ExtractPin } from "../src/englishMeaning/enwiktionaryExtract.js";
+import { addRecord, cleanGloss, entryKey, pageUrlOf, realSenseOf, RULE_VERSION, tierOf, type EnglishSense } from "../src/englishMeaning/enwiktionaryMeaning.js";
+import { countsOf, planCopy, type CopySense } from "../src/englishMeaning/meaningCopy.js";
+import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meaningPages.js";
+import { byKey, insertSql, rowsOfHeadwordsSql, type MeaningRow } from "../src/englishMeaning/meaningStore.js";
+import { readEnglish } from "../src/englishMeaning/meaningCopyCli.js";
+import { seedSql } from "../src/import/seedSql.js";
+import { fromNodeSqlite } from "../src/lookup/database.js";
+import { dictionaryTables } from "../src/lookup/served.js";
+
+const RELEASE = "it-copy-test";
+const NOW = "2026-12-02T20:00:00.000Z";
+
+let dir: string;
+let sqlite: DatabaseSync;
+
+before(async () => {
+  dir = await mkdtemp(join(tmpdir(), "lexema-copy-"));
+  const archive = join(dir, "dev-seed.jsonl.gz");
+  await writeFile(archive, gzipSync(await readFile("fixtures/dev-seed.jsonl")));
+  const { parts } = await seedSql({
+    input: archive,
+    outputDir: join(dir, "sql"),
+    schema: "src/db/schema.sql",
+    releaseId: RELEASE,
+    archiveR2Key: `releases/${RELEASE}.jsonl.gz`,
+    license: "CC-BY-SA-4.0",
+    onRejection: (rejection) => {
+      throw new Error(`fixture line rejected: ${JSON.stringify(rejection)}`);
+    },
+  });
+  sqlite = new DatabaseSync(":memory:");
+  for (const part of parts) sqlite.exec(await readFile(part, "utf8"));
+});
+
+after(async () => {
+  sqlite.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+async function pageOf(word: string): Promise<MeaningPage> {
+  const db = fromNodeSqlite(sqlite);
+  const [page] = await readMeaningPages(db, RELEASE, await dictionaryTables(db), [word]);
+  assert.ok(page.senses.length > 0, `${word} has senses`);
+  return page;
+}
+
+/** A page with only its senses of `pos`, the first `count` of them when given. */
+const only = (page: MeaningPage, pos: string, count?: number): MeaningPage => {
+  const senses = page.senses.filter((sense) => sense.pos === pos);
+  return { ...page, senses: count === undefined ? senses : senses.slice(0, count) };
+};
+
+const sense = (gloss: string, corroborators: string[] = []): EnglishSense => ({ gloss, corroborators });
+const extractOf = (entries: Record<string, EnglishSense[]>): Map<string, EnglishSense[]> =>
+  new Map(Object.entries(entries).map(([key, senses]) => {
+    const [word, pos] = key.split(" ");
+    return [entryKey(word, pos), senses];
+  }));
+
+const plan = (pages: MeaningPage[], extract: Map<string, EnglishSense[]>, held: MeaningRow[] = []) =>
+  planCopy(pages, extract, byKey(held), ENWIKTIONARY_EXTRACT, NOW);
+
+const needs = (senses: CopySense[]) => senses.map((s) => (s.need === "copied" ? `copied ${s.tier} ${s.english}` : s.need === "agent" ? `agent ${s.tier} [${s.candidates.join(" | ")}]` : s.need));
+
+test("an extract sense is real only with a gloss that is not form-of, alt-of, no-gloss or an extraction error; its gloss is its own, the last", () => {
+  assert.deepEqual(realSenseOf({ glosses: ["salt"], synonyms: [{ word: "cloruro di sodio" }], links: [["salt", "salt"]] }), { gloss: "salt", corroborators: ["cloruro di sodio", "salt"] });
+  assert.deepEqual(realSenseOf({ glosses: ["wit", "humour"] })?.gloss, "humour");
+  for (const raw of [
+    {},
+    { glosses: [] },
+    { glosses: ["plural of sala"], tags: ["form-of"] },
+    { glosses: ["alternative form of x"], tags: ["alt-of"] },
+    { glosses: ["plural of sala"], form_of: [{ word: "sala" }] },
+    { glosses: ["x"], alt_of: [{ word: "y" }] },
+    { glosses: ["x"], tags: ["no-gloss"] },
+    { glosses: ["x"], tags: ["error-lua-exec"] },
+    { glosses: ["x"], tags: ["error-unknown-tag"] },
+  ]) assert.equal(realSenseOf(raw), null, JSON.stringify(raw));
+});
+
+test("records are keyed by exact word and part of speech; non-Italian records are skipped; a repeated gloss is kept once", () => {
+  const into = new Map<string, EnglishSense[]>();
+  addRecord(into, { word: "sale", pos: "noun", lang_code: "it", senses: [{ glosses: ["salt"] }, { glosses: ["plural of sala"], tags: ["form-of"] }] });
+  addRecord(into, { word: "sale", pos: "noun", lang_code: "it", senses: [{ glosses: ["salt"] }, { glosses: ["wit"] }] });
+  addRecord(into, { word: "sale", pos: "verb", lang_code: "it", senses: [{ glosses: ["third-person singular of salire"], tags: ["form-of"] }] });
+  addRecord(into, { word: "Sale", pos: "noun", lang_code: "it", senses: [{ glosses: ["a town"] }] });
+  addRecord(into, { word: "sale", pos: "noun", lang_code: "la", senses: [{ glosses: ["Latin"] }] });
+  assert.deepEqual(into.get(entryKey("sale", "noun"))?.map((s) => s.gloss), ["salt", "wit"]);
+  assert.deepEqual(into.get(entryKey("sale", "verb")), []);
+  assert.deepEqual(into.get(entryKey("Sale", "noun"))?.map((s) => s.gloss), ["a town"]);
+});
+
+test("a gloss loses its trailing parentheticals and is trimmed; one inside the text stays", () => {
+  assert.equal(cleanGloss("salt (sodium chloride)"), "salt");
+  assert.equal(cleanGloss("  salt (cooking) (uncountable) "), "salt");
+  assert.equal(cleanGloss("(figurative) wit"), "(figurative) wit");
+  assert.equal(cleanGloss("salt (of the earth) mine"), "salt (of the earth) mine");
+  assert.equal(cleanGloss("(uncountable)"), "");
+});
+
+test("each word-and-POS group is tiered by its counts, and equal counts copy only with corroboration in every position", async () => {
+  const sale = only(await pageOf("sale"), "noun");
+  const one = sale.senses.slice(0, 1);
+  const two = sale.senses.slice(0, 2);
+  assert.equal(tierOf(one, []), "none");
+  assert.equal(tierOf(one, [sense("salt")]), "A");
+  assert.equal(tierOf(one, [sense("salt"), sense("wit")]), "C");
+  assert.equal(tierOf(two, [sense("salt")]), "D");
+  assert.equal(tierOf(sale.senses.slice(0, 3), [sense("salt"), sense("wit")]), "E");
+  // `sostanza denominata anche cloruro di sodio…` and `composto costituito da cationi e anioni`.
+  assert.equal(tierOf(two, [sense("salt", ["cloruro"]), sense("salt", ["composto chimico"])]), "B2");
+  // Crossed, or a shared word of three letters, is no corroboration.
+  assert.equal(tierOf(two, [sense("salt", ["composto"]), sense("salt", ["cloruro"])]), "B1");
+  assert.equal(tierOf(two, [sense("salt", ["sodio"]), sense("salt", ["da"])]), "B1");
+  assert.equal(tierOf(two, [sense("salt", ["SODIO"]), sense("salt", ["anioni"])]), "B2");
+});
+
+test("a clear match is copied with its rule, pin and page; a placed translation still wins", async () => {
+  // andare's verb places `go` and `depart` on its first two senses; its other three have none.
+  const andare = only(await pageOf("andare"), "verb");
+  assert.equal(andare.senses.length, 5);
+  const verbs = [
+    sense("to go", ["muoversi"]),
+    sense("to leave", ["partire"]),
+    sense("to belong (of things)", ["destinato"]),
+    sense("to need to be", ["participio"]),
+    sense("to go (to the toilet)", ["necessità"]),
+  ];
+  const result = plan([andare], extractOf({ "andare verb": verbs }));
+  assert.deepEqual(needs(result.senses), ["source", "source", "copied B2 to belong", "copied B2 to need to be", "copied B2 to go"]);
+  assert.deepEqual(
+    result.copied.map((row) => [row.english, row.ruleVersion, row.extractSha256, row.sourceUrl, row.generatedAt]),
+    ["to belong", "to need to be", "to go"].map((english) => [english, RULE_VERSION, ENWIKTIONARY_EXTRACT.sha256, "https://en.wiktionary.org/wiki/andare", NOW]),
+  );
+
+  // Stored, the rows are `copied` with no model, prompt or batch, and nothing else is written.
+  const lineBefore = sqlite.prepare("SELECT raw_json FROM source_record_json j JOIN source_record r USING (record_id) WHERE r.word = 'andare' ORDER BY r.line_no").all();
+  sqlite.exec(insertSql(result.copied));
+  sqlite.exec(insertSql(result.copied)); // written twice: the second writes nothing
+  const rows = sqlite.prepare(rowsOfHeadwordsSql(["andare"])).all() as unknown as MeaningRow[];
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.equal(row.origin, "copied");
+    assert.equal(row.model, null);
+    assert.equal(row.prompt_version, null);
+    assert.equal(row.batch_id, null);
+    assert.equal(row.rule_version, RULE_VERSION);
+    assert.equal(row.extract_sha256, ENWIKTIONARY_EXTRACT.sha256);
+    assert.equal(row.source_url, "https://en.wiktionary.org/wiki/andare");
+  }
+  assert.deepEqual(sqlite.prepare("SELECT raw_json FROM source_record_json j JOIN source_record r USING (record_id) WHERE r.word = 'andare' ORDER BY r.line_no").all(), lineBefore);
+  // A held meaning is kept, and copied again by nothing.
+  const again = plan([andare], extractOf({ "andare verb": verbs }), rows);
+  assert.deepEqual(needs(again.senses), ["source", "source", "held", "held", "held"]);
+  assert.equal(again.copied.length, 0);
+  sqlite.exec("DELETE FROM english_meaning");
+});
+
+test("every other tier goes to the agent with the cleaned glosses that fit, and no entry leaves pick-or-write", async () => {
+  const sale = only(await pageOf("sale"), "noun");
+  assert.equal(sale.senses.length, 5);
+  // D: five Italian senses, one English.
+  assert.deepEqual(needs(plan([sale], extractOf({ "sale noun": [sense("salt (sodium chloride)")] })).senses), Array(5).fill("agent D [salt]"));
+  // C: one Italian sense, several English; a gloss over the cap or empty once cleaned is not a candidate.
+  const long = "a".repeat(121);
+  assert.deepEqual(
+    needs(plan([only(sale, "noun", 1)], extractOf({ "sale noun": [sense("salt"), sense("wit (humour)"), sense(long), sense("(rare)"), sense("salt (cooking)")] })).senses),
+    ["agent C [salt | wit]"],
+  );
+  // E: bello's three nouns, on two records, against two English senses.
+  const bello = only(await pageOf("bello"), "noun");
+  assert.equal(bello.senses.length, 3);
+  assert.deepEqual(needs(plan([bello], extractOf({ "bello noun": [sense("beauty"), sense("good weather")] })).senses), Array(3).fill("agent E [beauty | good weather]"));
+  // B1: equal counts, no corroboration; not copied in listed order (Huey, 2026-12-02).
+  assert.deepEqual(needs(plan([bello], extractOf({ "bello noun": [sense("beauty"), sense("good weather"), sense("handsome man")] })).senses), Array(3).fill("agent B1 [beauty | good weather | handsome man]"));
+  // none: no entry, an entry under another part of speech, or only form-of senses.
+  assert.deepEqual(needs(plan([sale], extractOf({})).senses), Array(5).fill("agent none []"));
+  assert.deepEqual(needs(plan([sale], extractOf({ "sale verb": [sense("salt")] })).senses), Array(5).fill("agent none []"));
+  assert.deepEqual(needs(plan([sale], extractOf({ "sale noun": [] })).senses), Array(5).fill("agent none []"));
+  // A whose gloss does not fit: not copied, and no candidate.
+  assert.deepEqual(needs(plan([only(sale, "noun", 1)], extractOf({ "sale noun": [sense(long)] })).senses), ["agent A []"]);
+  assert.deepEqual(needs(plan([only(sale, "noun", 1)], extractOf({ "sale noun": [sense("salt (chemistry)")] })).senses), ["copied A salt"]);
+  const counts = countsOf(plan([sale, bello], extractOf({ "bello noun": [sense("beauty")] })));
+  assert.deepEqual(counts, { "need:agent": 8, "tier:none": 5, "tier:D": 3 });
+});
+
+test("the page URL is the en.wiktionary page of the exact headword, with no revision", () => {
+  assert.equal(pageUrlOf("andare"), "https://en.wiktionary.org/wiki/andare");
+  assert.equal(pageUrlOf("città"), "https://en.wiktionary.org/wiki/citt%C3%A0");
+  assert.equal(pageUrlOf("a posto"), "https://en.wiktionary.org/wiki/a_posto");
+  assert.equal(pageUrlOf("l'altro"), "https://en.wiktionary.org/wiki/l'altro");
+});
+
+test("the table holds a copied row only with its rule, pin and page and no model, and a generated row only the other way", () => {
+  const sha = "a".repeat(64);
+  const insert = (values: string) =>
+    `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id, rule_version, extract_sha256, source_url) VALUES ('sale', '${sha}', 'salt', ${values})`;
+  const url = "'https://en.wiktionary.org/wiki/sale'";
+  const pin = `'${"b".repeat(64)}'`;
+  assert.throws(() => sqlite.exec(insert(`'copied', 'm', 'p', '${NOW}', 'b', 'r', ${pin}, ${url}`)));
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, NULL, ${pin}, ${url}`)));
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', 'abc', ${url}`)));
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, 'https://it.wiktionary.org/wiki/sale'`)));
+  assert.throws(() => sqlite.exec(insert(`'picked', NULL, NULL, '${NOW}', NULL, NULL, NULL, NULL`)));
+  assert.throws(() => sqlite.exec(insert(`'picked', 'm', 'p', '${NOW}', 'b', 'r', ${pin}, ${url}`)));
+  sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, ${url}`));
+  sqlite.exec("DELETE FROM english_meaning");
+  sqlite.exec(insert(`'written', 'm', 'p', '${NOW}', 'b', NULL, NULL, NULL`));
+  sqlite.exec("DELETE FROM english_meaning");
+});
+
+/** An extract of `lines`, gzipped at `path`, and the pin of exactly those bytes. */
+async function pinned(path: string, lines: unknown[]): Promise<ExtractPin> {
+  const bytes = Buffer.from(lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const gz = gzipSync(bytes);
+  await writeFile(path, gz);
+  return {
+    ...ENWIKTIONARY_EXTRACT,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
+    records: lines.length,
+    archive: { path: "source/test.jsonl.gz", sha256: createHash("sha256").update(gz).digest("hex"), bytes: gz.length },
+  };
+}
+
+test("the extract is read only from an archive that matches its pin, archive and bytes alike", async () => {
+  const lines = [
+    { word: "sale", pos: "noun", lang_code: "it", senses: [{ glosses: ["salt"] }] },
+    { word: "andare", pos: "verb", lang_code: "it", senses: [{ glosses: ["to go"] }] },
+  ];
+  const path = join(dir, "extract.jsonl.gz");
+  const pin = await pinned(path, lines);
+  assert.equal(await extractArchive(pin, { given: path }), path);
+  const english = await readEnglish(path, pin, new Set(["sale"]));
+  assert.deepEqual([...english.keys()], [entryKey("sale", "noun")]);
+  assert.equal((await readEnglish(path, pin, undefined)).size, 2);
+
+  // Another archive is refused before a line is read; bytes that are not the pin's fail at the end of the read.
+  await assert.rejects(extractArchive({ ...pin, archive: { ...pin.archive, sha256: "0".repeat(64) } }, { given: path }), /refused/);
+  await assert.rejects(async () => {
+    for await (const _ of extractRecords(path, { ...pin, sha256: "0".repeat(64) })) void _;
+  }, /not the pinned/);
+  await assert.rejects(async () => {
+    for await (const _ of extractRecords(path, { ...pin, records: 3 })) void _;
+  }, /not the pinned/);
+
+  // A missing archive is fetched from lexema-data by its pinned path, and refused when the bytes are wrong.
+  const root = join(dir, "cache");
+  const fetched: string[] = [];
+  const at = await extractArchive(pin, { root, fetcher: async (from, to) => { fetched.push(from); await writeFile(to, await readFile(path)); } });
+  assert.equal(at, join(root, "source/test.jsonl.gz"));
+  assert.deepEqual(fetched, ["source/test.jsonl.gz"]);
+  await assert.rejects(extractArchive({ ...pin, archive: { ...pin.archive, path: "source/other.jsonl.gz" } }, { root, fetcher: async (_, to) => writeFile(to, "wrong") }), /refused/);
+});
+
+test("the pin is the extract ADR 0038 names, kept in lexema-data", () => {
+  assert.equal(ENWIKTIONARY_EXTRACT.sha256, "f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11");
+  assert.equal(ENWIKTIONARY_EXTRACT.bytes, 779_439_733);
+  assert.equal(ENWIKTIONARY_EXTRACT.records, 624_122);
+  assert.equal(ENWIKTIONARY_EXTRACT.builtOn, "2026-10-30");
+  assert.equal(ENWIKTIONARY_EXTRACT.dump, "enwiktionary-20261001");
+  assert.match(ENWIKTIONARY_EXTRACT.archive.path, /^source\//);
+});

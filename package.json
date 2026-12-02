@@ -44,6 +44,7 @@
     "report": "tsx src/readerReport/reportCli.ts",
     "report:issues": "tsx src/readerReport/reportIssuesCli.ts",
     "meanings:batch": "tsx src/englishMeaning/meaningBatchCli.ts",
+    "meanings:copy": "tsx src/englishMeaning/meaningCopyCli.ts",
     "measure:recovery": "tsx src/import/measureRecovery.ts",
     "measure:quality": "tsx src/import/measureQuality.ts",
     "measure:section-language": "tsx src/import/measureSectionLanguage.ts",

@@ -1281,11 +1281,29 @@ CREATE TABLE english_meaning (
   english           TEXT NOT NULL CHECK (english <> '' AND trim(english) = english),
   -- 'picked': one of the page's unplaced English translations, byte for byte,
   -- so its text is the source's (CC BY-SA, ADR 0009). 'written': the model's own.
-  origin            TEXT NOT NULL CHECK (origin IN ('picked', 'written')),
-  model             TEXT NOT NULL CHECK (model <> ''),
-  prompt_version    TEXT NOT NULL CHECK (prompt_version <> ''),
+  -- 'copied': an English Wiktionary gloss, copied by rule
+  -- `enwiktionary-meaning/v1` from the pinned Kaikki extract (ADR 0038), so
+  -- also the source's (CC BY-SA).
+  origin            TEXT NOT NULL CHECK (origin IN ('picked', 'written', 'copied')),
+  -- A picked or written meaning's model and prompt version; none on a copied one.
+  model             TEXT CHECK (model <> ''),
+  prompt_version    TEXT CHECK (prompt_version <> ''),
   generated_at      TEXT NOT NULL CHECK (generated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z'),
-  -- The Message Batches batch whose result this is.
-  batch_id          TEXT NOT NULL CHECK (batch_id <> ''),
+  -- The run whose result a picked or written meaning is; none on a copied one.
+  batch_id          TEXT CHECK (batch_id <> ''),
+  -- A copied meaning's rule version, the SHA-256 of the extract it was copied
+  -- from (`ENWIKTIONARY_EXTRACT` in src/englishMeaning/enwiktionaryExtract.ts),
+  -- and its en.wiktionary page; none on a picked or written one.
+  rule_version      TEXT CHECK (rule_version <> ''),
+  extract_sha256    TEXT CHECK (length(extract_sha256) = 64 AND extract_sha256 NOT GLOB '*[^0-9a-f]*'),
+  source_url        TEXT CHECK (substr(source_url, 1, 31) = 'https://en.wiktionary.org/wiki/' AND length(source_url) > 31),
+  CHECK (
+    CASE origin
+      WHEN 'copied' THEN model IS NULL AND prompt_version IS NULL AND batch_id IS NULL
+        AND rule_version IS NOT NULL AND extract_sha256 IS NOT NULL AND source_url IS NOT NULL
+      ELSE model IS NOT NULL AND prompt_version IS NOT NULL AND batch_id IS NOT NULL
+        AND rule_version IS NULL AND extract_sha256 IS NULL AND source_url IS NULL
+    END
+  ),
   PRIMARY KEY (headword, definition_sha256)
 ) STRICT;

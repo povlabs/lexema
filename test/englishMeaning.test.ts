@@ -245,9 +245,9 @@ test("a batch's results become stored meanings with their provenance, and a refu
   sqlite.exec("DELETE FROM english_meaning");
 });
 
-test("the table refuses an origin other than picked or written, and a key that is not a SHA-256", () => {
+test("the table refuses an origin other than picked, written or copied, and a key that is not a SHA-256", () => {
   const row = (origin: string, sha: string) =>
-    `INSERT INTO english_meaning VALUES ('sale', '${sha}', 'salt', '${origin}', 'm', 'p', '2026-11-16T00:00:00Z', 'b')`;
+    `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id) VALUES ('sale', '${sha}', 'salt', '${origin}', 'm', 'p', '2026-11-16T00:00:00Z', 'b')`;
   const sha = "a".repeat(64);
   assert.throws(() => sqlite.exec(row("source", sha)));
   assert.throws(() => sqlite.exec(row("picked", "abc")));

@@ -461,6 +461,34 @@ All three read the local D1 in `SEED_STATE` (default `.data/seed-state`); a
 remote D1 is refused. A dictionary seeded before the table needs
 `pnpm run update:upgrade` first, and a re-seed drops the stored meanings.
 
+#### Copy English from English Wiktionary
+
+Before any agent is asked, a sense with no source English may take a *copied*
+meaning from a pinned Kaikki extract of English Wiktionary's Italian entries
+([ADR 0038](./.decisions/0038-kaikki-enwiktionary-fills-english-meanings.md),
+[src/englishMeaning/enwiktionaryMeaning.ts](./src/englishMeaning/enwiktionaryMeaning.ts)).
+No model is called.
+
+```sh
+pnpm run meanings:copy plan --all --out .data/english-meanings
+pnpm run meanings:copy write andare sale
+```
+
+Rule `enwiktionary-meaning/v1` matches a word-and-POS group by exact spelling
+and part of speech and copies only tiers A (one sense each side) and B2 (equal
+counts, each pair corroborated by a shared word of four or more letters); every
+other sense is left to the agent with the extract's cleaned glosses as
+candidates, or with none when the extract has no real entry. `plan` prints the
+counts per tier and, with `--out`, keeps each sense's plan as
+`copy-plan.jsonl`; `write` also stores each copy in `english_meaning` with
+origin `copied`, the rule version, the extract's SHA-256 and the en.wiktionary
+page URL, and no model, prompt or batch. The extract is read only from its
+archive in `povlabs/lexema-data`, `source/enwiktionary-it-f112deb9.jsonl.gz`,
+fetched into `.data/source/` on first use and held to `ENWIKTIONARY_EXTRACT`
+([enwiktionaryExtract.ts](./src/englishMeaning/enwiktionaryExtract.ts)), never
+from kaikki.org; `--extract` names another copy, held to the same pin. `--all`
+reads the whole extract, about 3 GB of memory.
+
 ### Look at a pull request's Preview
 
 Each pull request's branch gets a Preview with all three sites, and one comment
