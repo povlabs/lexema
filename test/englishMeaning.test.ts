@@ -126,7 +126,8 @@ test("the request's prompt keeps a form-of's shape and glosses a given name, at 
     "variante grafica",
     "variante, vedi",
     "grafia alternativa",
-    "keeps that inflection or spelling",
+    "keeps the form's distinction where English can express it",
+    "where it cannot, give the natural English equivalent",
     "lemma's meaning alone",
     "different word that shares the headword",
     "nome proprio di persona",
@@ -136,7 +137,16 @@ test("the request's prompt keeps a form-of's shape and glosses a given name, at 
   ]) {
     assert.ok(block.text.includes(phrase), `SYSTEM lacks "${phrase}"`);
   }
-  assert.equal(PROMPT_VERSION, "english-meaning/v2");
+  // The general verb rule must carry the form-of exception itself, and state it
+  // before the form-of paragraph's "cook!" example applies it: an exception
+  // that only turns up after the rule it contradicts reads as an afterthought.
+  const verbException = "unless the definition is a form of another word";
+  assert.ok(block.text.includes(verbException), `SYSTEM lacks "${verbException}"`);
+  assert.ok(
+    block.text.indexOf(verbException) < block.text.indexOf('"cook!"'),
+    'the verb rule states its form-of exception before the "cook!" example',
+  );
+  assert.equal(PROMPT_VERSION, "english-meaning/v3");
 });
 
 test("the candidates are the page's unplaced English, and a pick is one of them byte for byte", async () => {
