@@ -506,17 +506,19 @@ The answers file is JSON Lines, one object per sense key: `headword`,
 `promptVersion`, `generatedAt` (ISO-8601 UTC) and `runId`, the runner's
 thread id, which the row keeps as its `batch_id`. Both commands validate
 every row against the plan and the local dictionary and print the counts and
-each refused row: a row is refused unless it is shaped, its key is one the
-plan sent to the agent and still a sense on the local page, a pick names one
-of the page's unplaced English translations or one of the plan's extract
-candidates, its prompt version is the current one and its time is not in the
-future; a key already held is skipped, never overwritten, and the first valid
-answer of a key is the one row. `write` then stores the valid rows in
-`english_meaning` in one transaction, keeping the SQL under
-`.data/english-meanings` (`--out` names another directory). Both read and
-write only the local D1 in `SEED_STATE` (default `.data/seed-state`); a
-remote D1 is refused, and a dictionary seeded before the table needs
-`pnpm run update:upgrade` first.
+each refused row: a row is refused unless it is shaped, its text can be
+written unchanged (a lone surrogate or a NUL is refused with its line), its
+key is one the plan sent to the agent and still a sense on the local page, a
+pick names one of the page's unplaced English translations or one of the
+plan's extract candidates, its prompt version is the current one and its
+time is not in the future; a key already held is skipped, never
+overwritten, and the first valid answer of a key is the one row. `write`
+then stores the valid rows in `english_meaning` in one transaction, keeping
+the SQL under `.data/english-meanings` (`--out` names another directory),
+each run a file it alone created, and its success line counts the rows the
+write itself inserted. Both read and write only the local D1 in
+`SEED_STATE` (default `.data/seed-state`); a remote D1 is refused, and a
+dictionary seeded before the table needs `pnpm run update:upgrade` first.
 
 ### Look at a pull request's Preview
 

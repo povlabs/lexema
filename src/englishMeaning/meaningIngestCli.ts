@@ -14,12 +14,15 @@
 // counts and each refused row. `plan` writes nothing; `write` then stores
 // the valid rows in `english_meaning` in one transaction, keeping the SQL
 // under `--out` (default `.data/english-meanings`), as `meanings:copy write`
-// keeps its own. A key already held keeps its row, and nothing at all is
-// stored if the one statement fails. Both read and write only the local D1
-// under `SEED_STATE` (default `.data/seed-state`); a remote D1 is refused,
-// and a stored `english_meaning` unlike schema.sql's sends `write` to
-// `pnpm run update:upgrade` first (#937).
+// keeps its own: each invocation a file it alone created, every string in it
+// a hex blob the writer cannot rewrite, and the success line counting what
+// the write itself inserted. A key already held keeps its row, and nothing
+// at all is stored if the one statement fails. Both read and write only the
+// local D1 under `SEED_STATE` (default `.data/seed-state`); a remote D1 is
+// refused, and a stored `english_meaning` unlike schema.sql's sends `write`
+// to `pnpm run update:upgrade` first (#937).
 
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,9 +34,10 @@ import { dictionaryTables } from "../lookup/served.js";
 import { upgradeFirst, upgradeNeededForWrites } from "../update/master.js";
 import { ENGLISH_MEANING_TABLES } from "../update/masterUpgrade.js";
 import { masterReaderOf } from "../update/updateCli.js";
+import { keyText } from "./englishMeaning.js";
 import { ingestLines, planIngest, readAnswers, readPlan } from "./meaningIngest.js";
 import { readMeaningPages, type MeaningPage } from "./meaningPages.js";
-import { byKey, insertSql, MEANING_TABLE, rowsOfHeadwordsSql, type MeaningRow } from "./meaningStore.js";
+import { blobInsertSql, byKey, MEANING_TABLE, rowsOfHeadwordsSql, type MeaningRow, type StoredMeaning } from "./meaningStore.js";
 
 const USAGE = [
   "usage: pnpm run meanings:ingest plan --answers <file> --plan <copy-plan.jsonl> [--out <dir>]",
@@ -90,6 +94,44 @@ async function readDictionary(state: string, headwords: readonly string[]): Prom
   }
 }
 
+/**
+ * How many of `stored`'s keys `english_meaning` holds right now, read from
+ * the state's SQLite file. Counted around one write, it says how many rows
+ * that write itself inserted: whatever a concurrent run stored beside it,
+ * before the count began, cancels out.
+ */
+async function storedCount(state: string, stored: readonly StoredMeaning[]): Promise<number> {
+  if (stored.length === 0) return 0;
+  const keys = new Set(stored.map((meaning) => keyText(meaning.key)));
+  const headwords = [...new Set(stored.map((meaning) => meaning.key.headword))];
+  const raw = new DatabaseSync(await dictionaryFile(state), { readOnly: true });
+  try {
+    return (raw.prepare(rowsOfHeadwordsSql(headwords)).all() as unknown as MeaningRow[]).filter((row) =>
+      keys.has(keyText({ headword: row.headword, definitionSha256: row.definition_sha256 })),
+    ).length;
+  } finally {
+    raw.close();
+  }
+}
+
+/**
+ * Write `sql` to a file only this invocation owns, created exclusively: the
+ * stamp names when, a random suffix makes two invocations that share a clock
+ * never share a file, and the `wx` flag never replaces a file another run
+ * made or a Wrangler process is reading. The file's path is returned.
+ */
+async function writeOwnSql(dir: string, stamp: string, sql: string): Promise<string> {
+  for (;;) {
+    const file = join(dir, `ingested-${stamp}-${randomBytes(4).toString("hex")}.sql`);
+    try {
+      await writeFile(file, sql, { flag: "wx" });
+      return file;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
 export async function main(args: readonly string[], environment: Environment = defaults): Promise<CommandResult> {
   const [command, ...rest] = args;
   if (command !== "plan" && command !== "write") return usageError(command === undefined ? "name a command" : `unknown command ${command}`, USAGE);
@@ -120,11 +162,16 @@ export async function main(args: readonly string[], environment: Environment = d
   const target = new LocalSeedTarget(environment.wrangler, state);
   const dir = out ?? resolve(".data/english-meanings");
   await mkdir(dir, { recursive: true });
-  const file = join(dir, `ingested-${environment.now().toISOString().replaceAll(":", "")}.sql`);
-  await writeFile(file, insertSql(ingest.stored));
-  // One file, one transaction: if any row fails, D1 keeps none of them.
+  // One file this invocation alone owns, one transaction in it: if any row
+  // fails, D1 keeps none of them, and no other run's Wrangler reads this file.
+  const file = await writeOwnSql(dir, environment.now().toISOString().replaceAll(":", ""), blobInsertSql(ingest.stored));
+  // What this write actually inserted: a concurrent run can win an ON
+  // CONFLICT between the read that planned the write and the write itself.
+  const before = await storedCount(state, ingest.stored);
   target.execute(["--file", file], false);
-  return { out: [...lines, `wrote ${ingest.stored.length} meaning(s) to ${MEANING_TABLE}`].join("\n"), status: 0 };
+  const inserted = (await storedCount(state, ingest.stored)) - before;
+  const skipped = ingest.stored.length - inserted;
+  return { out: [...lines, `wrote ${inserted} meaning(s) to ${MEANING_TABLE}${skipped > 0 ? `, skipped ${skipped} as already stored at write time` : ""}`].join("\n"), status: 0 };
 }
 
 if (isMain(import.meta.url)) finish(await main(process.argv.slice(2)));

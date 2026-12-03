@@ -17,11 +17,15 @@
 // * The plan file is the `copy-plan.jsonl` that
 //   `pnpm run meanings:copy plan --out <dir>` keeps: one `CopySense` a line,
 //   so the senses with `need: "agent"` and their extract `candidates` name
-//   the keys that are the agent's.
+//   the keys that are the agent's. An agent sense's `candidates` are a list
+//   of strings, and a line whose are anything else is an error, not a plan.
 //
 // Every row is validated, in this order, before anything is stored:
 //
-//   1. shape: every field present, a string, non-empty;
+//   1. shape: every field present, a string, non-empty, and text the local
+//      writer can carry unchanged — a lone surrogate or a NUL in a field is
+//      refused with its line, since the write's SQL file would store the one
+//      as U+FFFD and fail outright on the other;
 //   2. origin: `picked` or `written` only — `copied`, or anything else, is
 //      refused, and a copied row is never made here;
 //   3. the key (headword and definition hash, never a part of speech): one
@@ -37,7 +41,10 @@
 //      refusals reuse `readReply`'s reasons.
 //   5. provenance: `promptVersion` the current `PROMPT_VERSION`, and
 //      `generatedAt` a valid ISO-8601 UTC time ending `Z`, never later than
-//      now; `model` and `runId` are non-empty by the shape rule;
+//      now at the precision it was written with (its fraction is never
+//      rounded, which could hide a time just past now or move a valid one
+//      into the next second); `model` and `runId` are non-empty by the shape
+//      rule;
 //   6. shared key: senses can share one key, and the first valid answer for
 //      a key is the one row; a later answer for it is not stored and is
 //      reported `duplicate` (same text) or `conflict` (different text).
@@ -71,6 +78,26 @@ const ANSWER_FIELDS = ["headword", "definitionSha256", "origin", "english", "mod
 /** One line of the answers file, read: the answer it gives, or why none could be read. */
 export type ReadAnswer = { kind: "row"; at: number; row: AnswerRow } | { kind: "refused"; at: number; reason: string };
 
+/**
+ * What `text` holds that the local writer cannot carry unchanged — `"a lone
+ * surrogate"`, which the write's SQL file would store as U+FFFD, or `"a NUL"`,
+ * which makes the writer fail the whole statement — or undefined when every
+ * character survives. A stored row keeps the accepted text byte for byte or
+ * refuses it, never a replacement.
+ */
+function uncarryable(text: string): string | undefined {
+  for (let at = 0; at < text.length; at += 1) {
+    const unit = text.charCodeAt(at);
+    if (unit === 0) return "a NUL";
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const low = text.charCodeAt(at + 1);
+      if (!(low >= 0xdc00 && low <= 0xdfff)) return "a lone surrogate";
+      at += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return "a lone surrogate";
+  }
+  return undefined;
+}
+
 /** One answers line: the object it holds, or why it holds no answer. */
 function readAnswer(line: string, at: number): ReadAnswer {
   const refused = (reason: string): ReadAnswer => ({ kind: "refused", at, reason });
@@ -87,14 +114,17 @@ function readAnswer(line: string, at: number): ReadAnswer {
     if (value === undefined) return refused(`the answer names no ${name}`);
     if (typeof value !== "string") return refused(`the answer's ${name} is not a string`);
     if (value === "") return refused(`the answer's ${name} is empty`);
+    const carried = uncarryable(value);
+    if (carried !== undefined) return refused(`the answer's ${name} on line ${at} has ${carried} the local writer cannot carry unchanged`);
   }
   return { kind: "row", at, row: fields as unknown as AnswerRow };
 }
 
 /**
  * Read the answers file: JSON Lines, one object per sense key, every field
- * present, a string and non-empty. A trailing newline ends the file, not a
- * line; any other line is refused with its reason.
+ * present, a string, non-empty and text the local writer can carry unchanged.
+ * A trailing newline ends the file, not a line; any other line is refused
+ * with its reason.
  */
 export function readAnswers(text: string): ReadAnswer[] {
   const lines = text.split("\n");
@@ -105,7 +135,10 @@ export function readAnswers(text: string): ReadAnswer[] {
 /**
  * Read the plan file: the `copy-plan.jsonl` that `meanings:copy plan --out`
  * keeps, one `CopySense` a line. The plan is this repo's own output, so a
- * line that is not a plan sense is an error, not a refused answer.
+ * line that is not a plan sense is an error, not a refused answer. An agent
+ * sense names what the runner may pick from, so its `candidates` must be a
+ * list of strings: anything else would let a malformed plan offer a pick it
+ * never made, and is an error with its line.
  */
 export function readPlan(text: string): CopySense[] {
   const lines = text.split("\n");
@@ -121,6 +154,12 @@ export function readPlan(text: string): CopySense[] {
     const { headword, definitionSha256, need } = parsed as Record<string, unknown>;
     if (typeof headword !== "string" || typeof definitionSha256 !== "string" || typeof need !== "string") {
       throw new Error(`the plan's line ${at + 1} is not a copy-plan sense`);
+    }
+    if (need === "agent") {
+      const { candidates } = parsed as Record<string, unknown>;
+      if (!Array.isArray(candidates) || candidates.some((candidate) => typeof candidate !== "string")) {
+        throw new Error(`the plan's line ${at + 1} is an agent sense whose candidates are not a list of strings`);
+      }
     }
     return parsed as unknown as CopySense;
   });
@@ -235,7 +274,7 @@ export function planIngest(
       outcomes.push(refused(`the answer's generatedAt "${row.generatedAt}" is not an ISO-8601 UTC time ending Z`));
       continue;
     }
-    if (time.getTime() > now.getTime()) {
+    if (laterThan(time, now)) {
       outcomes.push(refused(`the answer's generatedAt "${row.generatedAt}" is later than now`));
       continue;
     }
@@ -257,19 +296,48 @@ export function planIngest(
   return { stored, outcomes };
 }
 
+/** An ISO-8601 UTC time as the gate reads it: the whole seconds it falls in, and the digits of its fraction. */
+interface UtcTime {
+  /** Epoch milliseconds of the time's whole seconds: the fraction never enters it. */
+  readonly whole: number;
+  /** The fraction's digits — `"0004"` of `.0004` — or `""` when the time names none. */
+  readonly fraction: string;
+}
+
 /**
  * `text` as an ISO-8601 UTC time ending `Z` — `2026-12-03T12:14:00.000Z`,
  * seconds and fraction optional — or undefined when it is not one, down to
  * its calendar day: a month or day that is no calendar date is not a time.
+ * The fraction is kept as written, never rounded into the time: rounding
+ * could hide a time just past now behind a shorter one, or move a valid time
+ * into the next second.
  */
-function utcOf(text: string): Date | undefined {
+function utcOf(text: string): UtcTime | undefined {
   const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?Z$/.exec(text);
   if (parts === null) return undefined;
   const [year, month, day, hour, minute, second] = [Number(parts[1]), Number(parts[2]), Number(parts[3]), Number(parts[4]), Number(parts[5]), Number(parts[6] ?? "0")];
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second, Math.round(Number(parts[7] ?? "0") * 1000)));
+  // The calendar check runs on the whole seconds alone, so the fraction can never carry into them.
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return undefined;
   if (date.getUTCHours() !== hour || date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second) return undefined;
-  return date;
+  return { whole: date.getTime(), fraction: parts[7] === undefined ? "" : parts[7].slice(1) };
+}
+
+/**
+ * Whether `time` is later than `now`, at the full precision it was written
+ * with: once the whole seconds reach now's, the fraction's digits compare
+ * against now's own sub-second milliseconds, so `12:00:00.0004Z` is later
+ * than `12:00:00.000Z` while `11:00:00.9999Z` is not — rounding either to
+ * milliseconds would say the opposite.
+ */
+function laterThan(time: UtcTime, now: Date): boolean {
+  const nowMs = now.getTime();
+  if (time.whole > nowMs) return true;
+  if (time.whole + 1000 <= nowMs) return false;
+  // Now falls inside the time's own second: its fraction decides, digit by digit.
+  const width = Math.max(time.fraction.length, 3);
+  const nowFraction = String(nowMs - time.whole).padStart(3, "0").padEnd(width, "0");
+  return time.fraction.padEnd(width, "0") > nowFraction;
 }
 
 /** The report of an ingest: what became of the answers, why each refused row was refused, and each refused row. */
