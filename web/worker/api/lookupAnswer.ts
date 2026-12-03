@@ -366,6 +366,20 @@ const citedRevisionAttribution = (cites: CitedRevision): AttributionJson => ({
 });
 
 /**
+ * The credit of an English meaning copied from the pinned English Wiktionary
+ * extract by rule `enwiktionary-meaning/v2` (ADR 0038, #933): the Italian
+ * section of the headword's en.wiktionary page, the `source_url` its row
+ * carries, under CC BY-SA 4.0 as Wikizionario's is. Nothing serves copied
+ * meanings yet; the reader that will hands it the row's own page URL.
+ */
+export const copiedMeaningAttribution = (sourceUrl: string): AttributionJson => ({
+  licence: "CC BY-SA 4.0",
+  licence_url: "https://creativecommons.org/licenses/by-sa/4.0/",
+  source: "Wiktionary",
+  source_url: sourceUrl,
+});
+
+/**
  * The credit of a cardinal rule `it-cardinal/v1` built: Lexema made it, by a
  * fixed rule, and no source states it, so it credits neither Wiktionary nor
  * CC BY-SA (Huey's ruling of 2026-10-18 on #804). Its link is the live

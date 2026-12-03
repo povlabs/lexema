@@ -75,7 +75,7 @@ export const NAME_INDEXES = ["name_entry_by_key"] as const;
 /** The tables `load:wikidata-words` writes the Wikidata words to (ADR 0033, #812), a word before its keys; a lookup reads them through the keys table's own key. */
 export const WIKIDATA_WORD_TABLES = ["wikidata_word", "wikidata_word_key"] as const;
 
-/** The table `meanings:batch` writes the English meanings to (ADR 0035, #933). */
+/** The table `meanings:batch` and `meanings:copy` write the English meanings to (ADR 0035, ADR 0038, #933). */
 export const ENGLISH_MEANING_TABLES = ["english_meaning"] as const;
 
 /** The tables `hide:records` writes a hidden record to (#382), after its cache revision. */
@@ -117,6 +117,8 @@ export const REBUILT_GROUPS = [
   { tables: ["corrected_edge"], indexes: ["corrected_edge_by_target"] },
   { tables: NAME_TABLES, indexes: NAME_INDEXES },
   { tables: WIKIDATA_WORD_TABLES, indexes: [] },
+  // A copied origin and its provenance (ADR 0038, #933) changed the table #936 made.
+  { tables: ENGLISH_MEANING_TABLES, indexes: [] },
 ] as const satisfies readonly { tables: readonly string[]; indexes: readonly string[] }[];
 
 /** A table the upgrade may rebuild. */
@@ -126,7 +128,7 @@ export type RebuiltTable = (typeof REBUILT_GROUPS)[number]["tables"][number];
  * Every table the upgrade may rebuild: the page-entry tables,
  * `corrected_definition`, `recovered_definition`, `recovered_label`,
  * `recovered_example`, `hidden_record`, `corrected_form`, `corrected_edge`,
- * `name_entry`, `wikidata_word` and `wikidata_word_key`.
+ * `name_entry`, `wikidata_word`, `wikidata_word_key` and `english_meaning`.
  */
 export const REBUILT_TABLES: readonly RebuiltTable[] = REBUILT_GROUPS.flatMap((group) => group.tables);
 

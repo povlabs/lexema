@@ -4,6 +4,7 @@
 // imported row.
 
 import { literal } from "../import/seedSql.js";
+import { pageUrlOf } from "./enwiktionaryMeaning.js";
 import { keyText, type GeneratedMeaning, type MeaningKey } from "./englishMeaning.js";
 
 export const MEANING_TABLE = "english_meaning";
@@ -19,32 +20,56 @@ export interface StoredMeaning {
   readonly batchId: string;
 }
 
+/**
+ * A meaning copied from the pinned English Wiktionary extract by a named rule
+ * (ADR 0038): no model and no prompt, but the rule version, the extract's
+ * SHA-256 and the en.wiktionary page it came from.
+ */
+export interface CopiedMeaning {
+  readonly key: MeaningKey;
+  readonly english: string;
+  readonly ruleVersion: string;
+  readonly extractSha256: string;
+  readonly sourceUrl: string;
+  /** ISO-8601 in UTC. */
+  readonly generatedAt: string;
+}
+
 /** A row as the table returns it. */
-export interface MeaningRow {
+export type MeaningRow = {
   headword: string;
   definition_sha256: string;
   english: string;
-  origin: "picked" | "written";
-  model: string;
-  prompt_version: string;
   generated_at: string;
-  batch_id: string;
-}
+} & (
+  | { origin: "picked" | "written"; model: string; prompt_version: string; batch_id: string; rule_version?: null; extract_sha256?: null; source_url?: null }
+  | { origin: "copied"; model: null; prompt_version: null; batch_id: null; rule_version: string; extract_sha256: string; source_url: string }
+);
 
-const COLUMNS = ["headword", "definition_sha256", "english", "origin", "model", "prompt_version", "generated_at", "batch_id"] as const;
+const COLUMNS = ["headword", "definition_sha256", "english", "origin", "model", "prompt_version", "generated_at", "batch_id", "rule_version", "extract_sha256", "source_url"] as const;
+
+const isCopied = (stored: StoredMeaning | CopiedMeaning): stored is CopiedMeaning => "ruleVersion" in stored;
+
+const valuesOf = (stored: StoredMeaning | CopiedMeaning): (string | null)[] =>
+  isCopied(stored)
+    ? [stored.key.headword, stored.key.definitionSha256, stored.english, "copied", null, null, stored.generatedAt, null, stored.ruleVersion, stored.extractSha256, stored.sourceUrl]
+    : [stored.key.headword, stored.key.definitionSha256, stored.meaning.english, stored.meaning.origin, stored.model, stored.promptVersion, stored.generatedAt, stored.batchId, null, null, null];
 
 /**
- * One transaction's SQL writing `meanings`. A key already held keeps its row:
- * collecting a batch twice writes nothing the second time, and a meaning is
- * replaced only by deleting it, never by a later run.
+ * One transaction's SQL writing `meanings`. A copied meaning is credited to
+ * its own headword's page (`pageUrlOf`), so another word's URL is refused
+ * before anything is written. A key already held keeps its row: collecting a
+ * batch twice writes nothing the second time, and a meaning is replaced only
+ * by deleting it, never by a later run.
  */
-export function insertSql(meanings: readonly StoredMeaning[]): string {
+export function insertSql(meanings: readonly (StoredMeaning | CopiedMeaning)[]): string {
   if (meanings.length === 0) return "";
-  const rows = meanings.map((stored) =>
-    [stored.key.headword, stored.key.definitionSha256, stored.meaning.english, stored.meaning.origin, stored.model, stored.promptVersion, stored.generatedAt, stored.batchId]
-      .map((value) => literal(value))
-      .join(", "),
-  );
+  const rows = meanings.map((stored) => {
+    if (isCopied(stored) && stored.sourceUrl !== pageUrlOf(stored.key.headword)) {
+      throw new Error(`a copied meaning of "${stored.key.headword}" is credited to another page: ${stored.sourceUrl}`);
+    }
+    return valuesOf(stored).map((value) => literal(value)).join(", ");
+  });
   return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n`;
 }
 

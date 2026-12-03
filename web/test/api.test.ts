@@ -45,7 +45,7 @@ import { SITE_LIMITS } from "./siteLimits.ts";
 import { RATE_WINDOW_SECONDS } from "@/worker/api/keyLimits.ts";
 import { FakeRateLimit, TestMetering } from "./metering.ts";
 import { SURFACE_ROUTE, wordPage } from "@/lib/dictionary/wordPage.ts";
-import { suggestionsOf } from "@/worker/api/lookupAnswer.ts";
+import { copiedMeaningAttribution, suggestionsOf } from "@/worker/api/lookupAnswer.ts";
 
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const RELEASE = "it-api-test";
@@ -179,6 +179,16 @@ test("a hand-kept reading is credited to the en.wiktionary revision it cites, al
   const batch = await okBody("lookup/batch", JSON.stringify({ q: ["Sig."] }));
   assert.deepEqual(batch.results.map((result: Json) => [result.lemma, result.attribution]), [["Sig.", cited]]);
   assert.deepEqual((await okBody("exists?q=Sig.")).attribution, cited);
+});
+
+test("an English meaning copied from the pinned extract is credited to the en.wiktionary page of its headword, under CC BY-SA 4.0 (#933, ADR 0038)", async () => {
+  // Nothing serves copied meanings yet; the reader that will hands this function the row's own `source_url`.
+  assert.deepEqual(copiedMeaningAttribution("https://en.wiktionary.org/wiki/andare#Italian"), {
+    licence: "CC BY-SA 4.0",
+    licence_url: "https://creativecommons.org/licenses/by-sa/4.0/",
+    source: "Wiktionary",
+    source_url: "https://en.wiktionary.org/wiki/andare#Italian",
+  });
 });
 
 /** Every spelling `findNearby` offers, in the order the answer lists them. */
