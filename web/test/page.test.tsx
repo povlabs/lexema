@@ -3145,7 +3145,12 @@ test("the Licence page reads, section by section, Huey's approved text in Italia
     [
       "changed",
       "4. Modifiche",
-      ["Lexema ha adattato il materiale di origine: è ristrutturato e indicizzato per la ricerca, alcune informazioni grammaticali sono aggiunte secondo regole, alcune formulazioni sono rese uniformi e singoli errori sono corretti. Lexema scrive definizioni solo in due casi: secondo una regola fissa, per i numeri scritti in lettere, e a mano, per i significati che il Wikizionario non ha o lascia vuoti, ciascuno tratto da una versione citata del Wiktionary in inglese."],
+      [
+        "Lexema ha adattato il materiale di origine: è ristrutturato e indicizzato per la ricerca, alcune informazioni grammaticali sono aggiunte secondo regole, alcune formulazioni sono rese uniformi e singoli errori sono corretti. Lexema scrive definizioni solo in due casi: secondo una regola fissa, per i numeri scritti in lettere, e a mano, per i significati che il Wikizionario non ha o lascia vuoti, ciascuno tratto da una versione citata del Wiktionary in inglese.",
+        // Added by #933 (ADR 0038, rule 7): the English meanings copied from the pinned English
+        // Wiktionary extract, its wording for Huey to approve on that pull request.
+        "I significati inglesi che Lexema mostra accanto ad alcune definizioni sono in parte copiati dal Wiktionary in inglese, con licenza CC BY-SA 4.0, da una copia fissa delle sue voci italiane: l’estrazione di kaikki.org costruita il 30 ottobre 2026 dal dump di Wiktionary del 1 ottobre 2026, SHA-256 f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11. Ciascun significato copiato riporta il link alla propria pagina.",
+      ],
     ],
     [
       "version",
@@ -3187,6 +3192,8 @@ test("the Licence page links each source and the licence where /attribution did,
       // The Wikidata credit (#794, ADR 0032).
       ["Wikidata", "https://www.wikidata.org/"],
       ["dedicazione Creative Commons CC0 1.0 Universale", "https://creativecommons.org/publicdomain/zero/1.0/deed.it"],
+      // The same English Wiktionary credit again in section 4, for the meanings copied from the pinned extract (#933, ADR 0038).
+      ["Wiktionary in inglese", "https://en.wiktionary.org/"],
       ["sezione 5 della licenza", "https://creativecommons.org/licenses/by-sa/4.0/legalcode"],
     ],
   );
@@ -3197,6 +3204,18 @@ test("the Licence page links each source and the licence where /attribution did,
   for (const page of [html, privacy()]) {
     for (const [, attributes] of page.matchAll(/<a ([^>]*href="(?:[/#]|mailto:)[^>]*)>/g)) assert.doesNotMatch(attributes, /target=/, attributes);
   }
+});
+
+test("the Licence page's Modifiche credits the English meanings copied from the pinned English Wiktionary extract (#933, ADR 0038)", () => {
+  const html = licence();
+  const sentence =
+    "I significati inglesi che Lexema mostra accanto ad alcune definizioni sono in parte copiati dal Wiktionary in inglese, con licenza CC BY-SA 4.0, " +
+    "da una copia fissa delle sue voci italiane: l’estrazione di kaikki.org costruita il 30 ottobre 2026 dal dump di Wiktionary del 1 ottobre 2026, " +
+    "SHA-256 f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11. Ciascun significato copiato riporta il link alla propria pagina.";
+  assert.ok(readSection(html, "changed").blocks.includes(sentence), "Modifiche carries the copied-meanings credit");
+  const section = sectionOf(html, "changed");
+  assert.match(section, exact('href="https://en.wiktionary.org/"'), "the credit links the English Wiktionary");
+  assert.ok(section.includes("f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11"), "the credit names the pinned extract's SHA-256");
 });
 
 test("the Privacy page reads, section by section, Huey's approved text in Italian (#139, #791)", () => {

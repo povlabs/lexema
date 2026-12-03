@@ -4,6 +4,7 @@
 // imported row.
 
 import { literal } from "../import/seedSql.js";
+import { pageUrlOf } from "./enwiktionaryMeaning.js";
 import { keyText, type GeneratedMeaning, type MeaningKey } from "./englishMeaning.js";
 
 export const MEANING_TABLE = "english_meaning";
@@ -55,13 +56,20 @@ const valuesOf = (stored: StoredMeaning | CopiedMeaning): (string | null)[] =>
     : [stored.key.headword, stored.key.definitionSha256, stored.meaning.english, stored.meaning.origin, stored.model, stored.promptVersion, stored.generatedAt, stored.batchId, null, null, null];
 
 /**
- * One transaction's SQL writing `meanings`. A key already held keeps its row:
- * collecting a batch twice writes nothing the second time, and a meaning is
- * replaced only by deleting it, never by a later run.
+ * One transaction's SQL writing `meanings`. A copied meaning is credited to
+ * its own headword's page (`pageUrlOf`), so another word's URL is refused
+ * before anything is written. A key already held keeps its row: collecting a
+ * batch twice writes nothing the second time, and a meaning is replaced only
+ * by deleting it, never by a later run.
  */
 export function insertSql(meanings: readonly (StoredMeaning | CopiedMeaning)[]): string {
   if (meanings.length === 0) return "";
-  const rows = meanings.map((stored) => valuesOf(stored).map((value) => literal(value)).join(", "));
+  const rows = meanings.map((stored) => {
+    if (isCopied(stored) && stored.sourceUrl !== pageUrlOf(stored.key.headword)) {
+      throw new Error(`a copied meaning of "${stored.key.headword}" is credited to another page: ${stored.sourceUrl}`);
+    }
+    return valuesOf(stored).map((value) => literal(value)).join(", ");
+  });
   return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n`;
 }
 

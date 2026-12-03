@@ -10,12 +10,15 @@
 // to the dictionary; with `--out` it also keeps every sense's plan as
 // `copy-plan.jsonl` there. `write` does the same, then stores each copied
 // meaning in `english_meaning` in one transaction. A key already held keeps
-// its row. Both read the extract only from its pinned archive
+// its row, a key two or more copied-or-agent senses share is never copied
+// (src/englishMeaning/meaningCopy.ts), and a stored `english_meaning` unlike
+// schema.sql's sends `write` to `pnpm run update:upgrade` first (#937). Both
+// read the extract only from its pinned archive
 // (`ENWIKTIONARY_EXTRACT`), from the source cache unless `--extract` names a
 // copy, and both read and write only the local D1 under `SEED_STATE`
 // (default `.data/seed-state`); a remote D1 is refused.
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { finish, flags, isMain, usageError, type CommandResult } from "../commandLine.js";
@@ -23,12 +26,13 @@ import { LocalSeedTarget, webWrangler, type Wrangler } from "../import/seedTarge
 import { fromNodeSqlite } from "../lookup/database.js";
 import { dictionaryFile, masterOf } from "../lookup/localDictionary.js";
 import { dictionaryTables } from "../lookup/served.js";
-import { upgradeFirst, upgradeNeededFor } from "../update/master.js";
+import { upgradeFirst, upgradeNeededForWrites } from "../update/master.js";
 import { ENGLISH_MEANING_TABLES } from "../update/masterUpgrade.js";
 import { masterReaderOf } from "../update/updateCli.js";
+import { keyText } from "./englishMeaning.js";
 import { ENWIKTIONARY_EXTRACT, extractArchive, extractRecords, type ExtractPin } from "./enwiktionaryExtract.js";
 import { addRecord, entryKey, RULE_VERSION, type EnglishSense } from "./enwiktionaryMeaning.js";
-import { countsOf, planCopy, type CopyPlan } from "./meaningCopy.js";
+import { countsOf, planCopy, type CopyPlan, type CopySense } from "./meaningCopy.js";
 import { readMeaningPages } from "./meaningPages.js";
 import { byKey, insertSql, MEANING_TABLE, type MeaningRow } from "./meaningStore.js";
 
@@ -36,6 +40,9 @@ const USAGE = [
   "usage: pnpm run meanings:copy plan <word>... | --all [--extract <file>] [--out <dir>]",
   "       pnpm run meanings:copy write <word>... | --all [--extract <file>] [--out <dir>]",
 ].join("\n");
+
+/** schema.sql, whose `english_meaning` definition the write preflight compares the stored table with. */
+const SCHEMA = resolve("src/db/schema.sql");
 
 /** How many headwords one read of the dictionary takes. */
 const PAGE_CHUNK = 500;
@@ -110,6 +117,19 @@ export function planLines(plan: CopyPlan, releaseId: string, pin: ExtractPin, mi
   const headwords = new Set(plan.senses.map((sense) => sense.headword));
   const lackingHeadwords = new Set(lacking.map((sense) => sense.headword));
   const groups = new Set(lacking.map((sense) => entryKey(sense.headword, sense.pos)));
+  // The senses the shared-key guard moved to the agent (#937): their headword
+  // and definition hash name the key, and their one candidate is the text the
+  // key would have copied, so the line can count the keys whose copies agreed.
+  const moved = plan.senses.filter((sense): sense is CopySense & { need: "agent"; notCopied: "shared storage key" } => sense.need === "agent" && sense.notCopied === "shared storage key");
+  const textsOfKey = new Map<string, { senses: number; texts: Set<string> }>();
+  for (const sense of moved) {
+    const key = keyText({ headword: sense.headword, definitionSha256: sense.definitionSha256 });
+    const held = textsOfKey.get(key) ?? { senses: 0, texts: new Set<string>() };
+    held.senses += 1;
+    held.texts.add(sense.candidates[0] ?? "");
+    textsOfKey.set(key, held);
+  }
+  const identical = [...textsOfKey.values()].filter(({ senses, texts }) => senses > 1 && texts.size === 1).length;
   return [
     `master ${releaseId}, rule ${RULE_VERSION}, extract ${pin.sha256} (built ${pin.builtOn} from ${pin.dump})`,
     `headwords with a non-form-of sense: ${headwords.size}; lacking English on at least one: ${lackingHeadwords.size}`,
@@ -120,6 +140,7 @@ export function planLines(plan: CopyPlan, releaseId: string, pin: ExtractPin, mi
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([name, count]) => `  ${name}: ${count}`),
     `copied rows: ${plan.copied.length} (from ${counts["need:copied"] ?? 0} senses); left to the agent: ${counts["need:agent"] ?? 0}`,
+    `shared storage key(s): ${textsOfKey.size} key(s) with ${moved.length} sense(s) sent to the agent instead of a copy; ${identical} would have had identical copied text`,
     ...(missing.length === 0 ? [] : [`words with no served record: ${missing.slice(0, 20).join(", ")}${missing.length > 20 ? ` and ${missing.length - 20} more` : ""}`]),
   ];
 }
@@ -145,8 +166,11 @@ export async function main(args: readonly string[], environment: Environment = d
 
   const state = stateOf(environment.env);
   if (command === "write") {
-    const needed = upgradeNeededFor(masterReaderOf(new LocalSeedTarget(environment.wrangler, state)), ENGLISH_MEANING_TABLES);
-    if (needed.length > 0) return { out: upgradeFirst(new LocalSeedTarget(environment.wrangler, state).dictionary, needed), status: 1 };
+    // The preflight also refuses a table whose stored definition is not
+    // schema.sql's, an old #936 layout the insert would fail on: `update:upgrade` rebuilds it (#937).
+    const target = new LocalSeedTarget(environment.wrangler, state);
+    const needed = upgradeNeededForWrites(masterReaderOf(target), ENGLISH_MEANING_TABLES, await readFile(SCHEMA, "utf8"));
+    if (needed.length > 0) return { out: upgradeFirst(target.dictionary, needed), status: 1 };
   }
   const { plan, releaseId, missing } = await planOver(environment, words, options.get("extract"));
   const lines = [...planLines(plan, releaseId, environment.pin, missing), ...(await keep(out, plan))];

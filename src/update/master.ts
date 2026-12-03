@@ -184,6 +184,23 @@ export function upgradeNeededFor(reader: MasterReader, names: readonly string[])
   return names.filter((name) => needed.has(name));
 }
 
+/**
+ * The upgrade names among `names` the master lacks, or holds unlike
+ * schema.sql: what `upgradeNeededFor` lists, and a name of `names` the master
+ * holds with a stored definition that differs from `schema.sql`'s
+ * (`changedUpgrade`, so only a name the upgrade may rebuild). Such a table
+ * passes `upgradeNeededFor` yet refuses an insert that names schema.sql's
+ * columns, an old `english_meaning` before #933's provenance columns did, so a
+ * command whose SQL writes into `names` refuses to write while any is listed,
+ * and `update:upgrade`, which rebuilds the table with its rows, is what
+ * clears both (#937).
+ */
+export function upgradeNeededForWrites(reader: MasterReader, names: readonly string[], schema: string): string[] {
+  const needed = new Set(upgradeNeededFor(reader, names));
+  for (const name of changedUpgrade(reader, schema)) if (names.includes(name)) needed.add(name);
+  return names.filter((name) => needed.has(name));
+}
+
 /** Why a command does not write into `dictionary` while the upgrade has `needed` to do: it names the command that does it. */
 export const upgradeFirst = (dictionary: string, needed: readonly string[]): string =>
   `${dictionary} needs pnpm run update:upgrade first, for ${needed.join(", ")}. Nothing was written.`;

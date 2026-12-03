@@ -85,7 +85,12 @@ describes the current page.
 > - i tag grammaticali della fonte sono stati mappati su un insieme ristretto e uniforme;
 > - alcune informazioni presenti nella fonte non sono state importate;
 > - articoli e altre indicazioni grammaticali contrassegnate come «calcolate da Lexema» sono generate
->   da regole deterministiche nostre, non provengono dalla fonte.
+>   da regole deterministiche nostre, non provengono dalla fonte;
+> - i significati inglesi mostrati accanto ad alcune definizioni sono in parte copiati dal
+>   [Wiktionary in inglese](https://en.wiktionary.org/), con licenza CC BY-SA 4.0, da una copia fissa delle
+>   sue voci italiane (l'estrazione di kaikki.org del 30 ottobre 2026, dal dump del 1 ottobre 2026,
+>   SHA-256 `f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11`); ciascun significato
+>   copiato riporta il link alla propria pagina ([ADR 0038](../.decisions/0038-kaikki-enwiktionary-fills-english-meanings.md), #933).
 >
 > Il testo delle definizioni non è stato riscritto né generato automaticamente. Dove Lexema aggiunge
 > contenuto proprio, questo è sempre indicato come tale e tenuto separato dal testo della fonte.

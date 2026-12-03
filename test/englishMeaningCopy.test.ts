@@ -18,7 +18,7 @@ import { addRecord, cleanGloss, entryKey, pageUrlOf, realSenseOf, RULE_VERSION, 
 import { countsOf, planCopy, type CopySense } from "../src/englishMeaning/meaningCopy.js";
 import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meaningPages.js";
 import { byKey, insertSql, rowsOfHeadwordsSql, type MeaningRow } from "../src/englishMeaning/meaningStore.js";
-import { readEnglish } from "../src/englishMeaning/meaningCopyCli.js";
+import { planLines, readEnglish } from "../src/englishMeaning/meaningCopyCli.js";
 import { seedSql } from "../src/import/seedSql.js";
 import { fromNodeSqlite } from "../src/lookup/database.js";
 import { dictionaryTables } from "../src/lookup/served.js";
@@ -106,12 +106,21 @@ test("records are keyed by exact word and part of speech; non-Italian records ar
   assert.deepEqual(into.get(entryKey("Sale", "noun"))?.map((s) => s.gloss), ["a town"]);
 });
 
-test("a gloss loses its trailing parentheticals and is trimmed; one inside the text stays", () => {
+test("a gloss loses its trailing parentheticals, nested ones included, and is trimmed; one inside the text stays", () => {
   assert.equal(cleanGloss("salt (sodium chloride)"), "salt");
   assert.equal(cleanGloss("  salt (cooking) (uncountable) "), "salt");
+  assert.equal(cleanGloss("tool (used outdoors (rarely))"), "tool");
+  assert.equal(cleanGloss("tool ((a) (b) c)"), "tool");
+  assert.equal(cleanGloss("tool (a) b (c (d) e)"), "tool (a) b");
+  // Parentheses that do not balance are left alone.
+  assert.equal(cleanGloss("tool (rarely"), "tool (rarely");
+  assert.equal(cleanGloss("tool (rarely))"), "tool (rarely))");
   assert.equal(cleanGloss("(figurative) wit"), "(figurative) wit");
   assert.equal(cleanGloss("salt (of the earth) mine"), "salt (of the earth) mine");
+  // A gloss that is all parenthetical cleans to nothing, so it is never copied.
   assert.equal(cleanGloss("(uncountable)"), "");
+  assert.equal(cleanGloss("(x) (y)"), "");
+  assert.equal(cleanGloss("(x (y))"), "");
 });
 
 test("each word-and-POS group is tiered by its counts, and equal counts copy only with corroboration in every position", async () => {
@@ -228,6 +237,54 @@ test("the rule is v2: the crossed-pairing check and the #Italian anchor, as ADR 
   assert.equal(RULE_VERSION, "enwiktionary-meaning/v2");
 });
 
+test("senses of one headword that share a storage key are all sent to the agent, and no row is copied (#937)", async () => {
+  // sottovento's adj and adv records each give one sense, both glossed `leeward`: one headword,
+  // one definition text, so one storage key (`keyOf`, which never reads the part of speech).
+  const sottovento = await pageOf("sottovento");
+  assert.deepEqual(
+    sottovento.senses.map((sense) => [sense.pos, sense.definition.text, sense.definition.sha256]),
+    [
+      ["adj", "leeward", sottovento.senses[0].definition.sha256],
+      ["adv", "leeward", sottovento.senses[0].definition.sha256],
+    ],
+  );
+
+  // Two would-be copies with different English: neither is copied, both keep their tier, and each
+  // is offered the gloss it would have been copied with (ADR 0038, rule 6).
+  const different = plan([sottovento], extractOf({ "sottovento adj": [sense("leeward, sheltered")], "sottovento adv": [sense("downwind")] }));
+  assert.deepEqual(needs(different.senses), ["agent A [leeward, sheltered]", "agent A [downwind]"]);
+  assert.equal(different.copied.length, 0);
+  assert.deepEqual(countsOf(different), { "need:agent": 2, "tier:A (not copied: shared storage key)": 2 });
+
+  // The same English on both sides: still not copied, the rule never copies a shared key.
+  const same = plan([sottovento], extractOf({ "sottovento adj": [sense("downwind")], "sottovento adv": [sense("downwind")] }));
+  assert.deepEqual(needs(same.senses), ["agent A [downwind]", "agent A [downwind]"]);
+  assert.equal(same.copied.length, 0);
+
+  // A copy against an agent sense: the copy is refused, and the agent sense keeps its own tier and candidates.
+  const mixed = plan([sottovento], extractOf({ "sottovento adj": [sense("first"), sense("second")], "sottovento adv": [sense("downwind")] }));
+  assert.deepEqual(needs(mixed.senses), ["agent C [first | second]", "agent A [downwind]"]);
+  assert.equal(mixed.copied.length, 0);
+  assert.deepEqual(countsOf(mixed), { "need:agent": 2, "tier:C": 1, "tier:A (not copied: shared storage key)": 1 });
+
+  // A sense with its own key is copied beside them, one row per copied sense, and the plan log
+  // counts the keys and senses the guard moved, and the keys whose copies would have agreed.
+  const studente = await pageOf("studente");
+  const both = plan([sottovento, studente], extractOf({ "sottovento adj": [sense("leeward, sheltered")], "sottovento adv": [sense("downwind")], "studente noun": [sense("student")] }));
+  assert.deepEqual(needs(both.senses), ["agent A [leeward, sheltered]", "agent A [downwind]", "copied A student"]);
+  assert.deepEqual(
+    both.copied.map((row) => [row.key.headword, row.english, row.sourceUrl]),
+    [["studente", "student", "https://en.wiktionary.org/wiki/studente#Italian"]],
+  );
+  const lines = planLines(both, RELEASE, ENWIKTIONARY_EXTRACT, []);
+  assert.equal(
+    lines.find((line) => line.startsWith("shared storage key(s):")),
+    "shared storage key(s): 1 key(s) with 2 sense(s) sent to the agent instead of a copy; 0 would have had identical copied text",
+  );
+  const agreed = planLines(same, RELEASE, ENWIKTIONARY_EXTRACT, []).find((line) => line.startsWith("shared storage key(s):"));
+  assert.equal(agreed, "shared storage key(s): 1 key(s) with 2 sense(s) sent to the agent instead of a copy; 1 would have had identical copied text");
+});
+
 test("the page URL is the Italian section of the en.wiktionary page of the exact headword, with no revision", () => {
   assert.equal(pageUrlOf("andare"), "https://en.wiktionary.org/wiki/andare#Italian");
   assert.equal(pageUrlOf("città"), "https://en.wiktionary.org/wiki/citt%C3%A0#Italian");
@@ -239,18 +296,38 @@ test("the table holds a copied row only with its rule, pin and page and no model
   const sha = "a".repeat(64);
   const insert = (values: string) =>
     `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id, rule_version, extract_sha256, source_url) VALUES ('sale', '${sha}', 'salt', ${values})`;
-  const url = "'https://en.wiktionary.org/wiki/sale'";
+  const url = "'https://en.wiktionary.org/wiki/sale#Italian'";
   const pin = `'${"b".repeat(64)}'`;
   assert.throws(() => sqlite.exec(insert(`'copied', 'm', 'p', '${NOW}', 'b', 'r', ${pin}, ${url}`)));
   assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, NULL, ${pin}, ${url}`)));
   assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', 'abc', ${url}`)));
-  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, 'https://it.wiktionary.org/wiki/sale'`)));
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, 'https://it.wiktionary.org/wiki/sale#Italian'`)));
+  // The page names its own headword and its Italian section (ADR 0038, rule 7): a URL with no
+  // headword before the anchor, or one without the anchor, is refused (#937).
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, 'https://en.wiktionary.org/wiki/#Italian'`)));
+  assert.throws(() => sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, 'https://en.wiktionary.org/wiki/sale'`)));
   assert.throws(() => sqlite.exec(insert(`'picked', NULL, NULL, '${NOW}', NULL, NULL, NULL, NULL`)));
   assert.throws(() => sqlite.exec(insert(`'picked', 'm', 'p', '${NOW}', 'b', 'r', ${pin}, ${url}`)));
   sqlite.exec(insert(`'copied', NULL, NULL, '${NOW}', NULL, 'r', ${pin}, ${url}`));
   sqlite.exec("DELETE FROM english_meaning");
   sqlite.exec(insert(`'written', 'm', 'p', '${NOW}', 'b', NULL, NULL, NULL`));
   sqlite.exec("DELETE FROM english_meaning");
+});
+
+test("the copied-row writer refuses a row credited to another headword's page (#937)", () => {
+  const row = (sourceUrl: string) => ({
+    key: { headword: "sale", definitionSha256: "a".repeat(64) },
+    english: "salt",
+    ruleVersion: RULE_VERSION,
+    extractSha256: ENWIKTIONARY_EXTRACT.sha256,
+    sourceUrl,
+    generatedAt: NOW,
+  });
+  sqlite.exec(insertSql([row(pageUrlOf("sale"))]));
+  assert.equal((sqlite.prepare("SELECT count(*) AS n FROM english_meaning").get() as { n: number }).n, 1);
+  sqlite.exec("DELETE FROM english_meaning");
+  assert.throws(() => insertSql([row(pageUrlOf("altrove"))]), /credited to another page/);
+  assert.throws(() => insertSql([row("https://en.wiktionary.org/wiki/#Italian")]), /credited to another page/);
 });
 
 /** An extract of `lines`, gzipped at `path`, and the pin of exactly those bytes. */

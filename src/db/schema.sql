@@ -1293,10 +1293,16 @@ CREATE TABLE english_meaning (
   batch_id          TEXT CHECK (batch_id <> ''),
   -- A copied meaning's rule version, the SHA-256 of the extract it was copied
   -- from (`ENWIKTIONARY_EXTRACT` in src/englishMeaning/enwiktionaryExtract.ts),
-  -- and its en.wiktionary page; none on a picked or written one.
+  -- and its en.wiktionary page, the Italian section of its own headword's page
+  -- (`pageUrlOf`: `https://en.wiktionary.org/wiki/<word>#Italian`); none on a
+  -- picked or written one.
   rule_version      TEXT CHECK (rule_version <> ''),
   extract_sha256    TEXT CHECK (length(extract_sha256) = 64 AND extract_sha256 NOT GLOB '*[^0-9a-f]*'),
-  source_url        TEXT CHECK (substr(source_url, 1, 31) = 'https://en.wiktionary.org/wiki/' AND length(source_url) > 31),
+  source_url        TEXT CHECK (
+    substr(source_url, 1, 31) = 'https://en.wiktionary.org/wiki/'
+    AND substr(source_url, -8) = '#Italian'
+    AND length(source_url) > 39
+  ),
   CHECK (
     CASE origin
       WHEN 'copied' THEN model IS NULL AND prompt_version IS NULL AND batch_id IS NULL

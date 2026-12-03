@@ -83,14 +83,32 @@ export function addRecord(into: Map<string, EnglishSense[]>, record: unknown): v
   into.set(key, list);
 }
 
-/** A gloss with its trailing parentheticals taken off and trimmed. The raw line is never edited. */
+/**
+ * A gloss with its trailing parentheticals taken off, nested ones included,
+ * and trimmed. A trailing `(…)` is read by a balanced scan from the end, and
+ * taken off again and again until nothing trailing is left; parentheses that
+ * do not balance are left alone, and a gloss that is all parenthetical cleans
+ * to the empty string, which no meaning may carry. The raw line is never
+ * edited.
+ */
 export function cleanGloss(gloss: string): string {
   let text = gloss.trim();
   for (;;) {
-    const next = text.replace(/\s*\([^()]*\)$/u, "").trim();
+    const next = withoutTrailingParenthetical(text);
     if (next === text) return text;
-    text = next;
+    text = next.trim();
   }
+}
+
+/** `text` without its trailing parenthetical, `(…)` balanced from the end, or `text` itself when it does not end in one or its parentheses never balance. */
+function withoutTrailingParenthetical(text: string): string {
+  if (!text.endsWith(")")) return text;
+  let depth = 0;
+  for (let at = text.length - 1; at >= 0; at -= 1) {
+    if (text[at] === ")") depth += 1;
+    else if (text[at] === "(" && (depth -= 1) === 0) return text.slice(0, at);
+  }
+  return text;
 }
 
 /** A cleaned gloss that a meaning may carry: non-empty, within MAX_ENGLISH, one line. */
