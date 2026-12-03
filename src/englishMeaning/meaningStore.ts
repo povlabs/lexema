@@ -73,6 +73,33 @@ export function insertSql(meanings: readonly (StoredMeaning | CopiedMeaning)[]):
   return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n`;
 }
 
+/**
+ * A string as the UTF-8 bytes the local D1 writer stores exactly: a hex
+ * blob, whose digits no SQL reader rewrites.
+ */
+const blobOf = (text: string): string => `CAST(X'${Buffer.from(text, "utf8").toString("hex")}' AS TEXT)`;
+
+/**
+ * One transaction's SQL writing the ingest's `meanings` through the local D1
+ * file writer, whose transport reads the file as SQL text before running it:
+ * Wrangler strips a `BEGIN TRANSACTION;` it finds anywhere in that text —
+ * inside a quoted string as much as outside it — and a NUL breaks its SQL
+ * parsing on the whole statement. Every string here is its bytes as a hex
+ * blob instead, so what D1 stores is the text the ingest accepted, byte for
+ * byte. The ingest refuses text that cannot be carried at all
+ * (src/englishMeaning/meaningIngest.ts), so every blob decodes as written.
+ * The `RETURNING` clause makes the statement answer the rows this INSERT
+ * itself stored, on the connection that ran it: the only count a writer may
+ * claim, when another run can win a key between the read that planned the
+ * write and the INSERT itself. `insertSql` keeps its own callers: this
+ * writer's path is the ingest's.
+ */
+export function blobInsertSql(meanings: readonly StoredMeaning[]): string {
+  if (meanings.length === 0) return "";
+  const rows = meanings.map((stored) => valuesOf(stored).map((value) => (value === null ? "NULL" : blobOf(value))).join(", "));
+  return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING RETURNING headword, definition_sha256;\n`;
+}
+
 /** The SELECT for the rows of `headwords`. */
 export const rowsOfHeadwordsSql = (headwords: readonly string[]): string =>
   `SELECT ${COLUMNS.join(", ")} FROM ${MEANING_TABLE} WHERE headword IN (SELECT value FROM json_each(${literal(JSON.stringify([...headwords]))})) ORDER BY headword, definition_sha256`;

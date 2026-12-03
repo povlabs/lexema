@@ -15,7 +15,7 @@ export const MEANING_MODEL = "claude-sonnet-5-5";
  * change to `SYSTEM`, `userTurn` or `REPLY_FORMAT`, so a meaning says which
  * wording made it.
  */
-export const PROMPT_VERSION = "english-meaning/v2";
+export const PROMPT_VERSION = "english-meaning/v3";
 
 /** A meaning is a few words; the reply is one small JSON object. */
 const MAX_TOKENS = 1024;
@@ -28,9 +28,9 @@ Decide in this order:
 1. If a candidate is a good English equivalent of this sense, pick it. Copy its text exactly as listed, character for character, and set "origin" to "picked". Prefer the candidate a learner would most expect for this sense. Never pick a candidate that fits only another sense.
 2. If no candidate fits this sense, or there are none, write your own English equivalent and set "origin" to "written".
 
-The English is a short dictionary gloss: the English word or a short phrase a bilingual dictionary would give, at most ${MAX_ENGLISH} characters, on one line. For a verb, start with "to" ("to go"). For a noun, give no article unless it is part of the meaning. Do not explain, do not add notes, quotes or parentheses unless a bilingual dictionary would. Do not translate the definition word for word; give the equivalent of the word in this sense.
+The English is a short dictionary gloss: the English word or a short phrase a bilingual dictionary would give, at most ${MAX_ENGLISH} characters, on one line. For a verb, start with "to" ("to go"), unless the definition is a form of another word (see below). For a noun, give no article unless it is part of the meaning. Do not explain, do not add notes, quotes or parentheses unless a bilingual dictionary would. Do not translate the definition word for word; give the equivalent of the word in this sense.
 
-Some definitions give a form of another word, not a meaning of their own: a plural ("plurale di …"), a marked verb form ("imperativo …", "seconda o terza persona …"), or a spelling variant ("variante di …", "variante grafica", "variante, vedi …", "grafia alternativa"). The gloss keeps that inflection or spelling: give the English of the word the definition names, never the lemma's meaning alone ("cook!" for an imperative, not "to cook"). Gloss what this sense's definition says, not a different word that shares the headword. A definition "nome proprio di persona", maschile or femminile, takes a short gloss such as "male given name" or "female given name"; do not give the name alone.
+Some definitions give a form of another word, not a meaning of their own: a plural ("plurale di …"), a marked verb form ("imperativo …", "seconda o terza persona …"), or a spelling variant ("variante di …", "variante grafica", "variante, vedi …", "grafia alternativa"). The gloss keeps the form's distinction where English can express it; where it cannot, give the natural English equivalent. Give the English of the word the definition names, never the lemma's meaning alone ("cook!" for an imperative, not "to cook"). Gloss what this sense's definition says, not a different word that shares the headword. A definition "nome proprio di persona", maschile or femminile, takes a short gloss such as "male given name" or "female given name"; do not give the name alone.
 
 Reply with only the JSON object.`;
 
