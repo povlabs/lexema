@@ -11,10 +11,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import type Anthropic from "@anthropic-ai/sdk";
-import { Candidates, DefinitionText, needOf, PickedMeaning, readReply, WrittenMeaning } from "../src/englishMeaning/englishMeaning.js";
+import { Candidates, DefinitionText, needOf, PickedMeaning, readReply, WrittenMeaning, type MeaningSense } from "../src/englishMeaning/englishMeaning.js";
 import { planBatch, readResults } from "../src/englishMeaning/meaningBatch.js";
 import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meaningPages.js";
-import { MEANING_MODEL, PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
+import { MEANING_MODEL, meaningRequest, PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
 import { byKey, insertSql, rowsOfHeadwordsSql, type MeaningRow } from "../src/englishMeaning/meaningStore.js";
 import { seedSql } from "../src/import/seedSql.js";
 import { fromNodeSqlite } from "../src/lookup/database.js";
@@ -98,6 +98,45 @@ test("a form-of sense gets no meaning and sends nothing", async () => {
     ],
   );
   assert.equal(plan.requests.length, 0);
+});
+
+test("the request's prompt keeps a form-of's shape and glosses a given name, at a version bumped from v1", () => {
+  // A form-of sense the source tags never asks (the test above); one it leaves
+  // untagged still reaches the model, and the 2026-12-03 test batch lost those
+  // replies to the lemma ("to cook" for an imperative, a plural as singular) and
+  // given names to the bare name. The fix is prompt text, so the phrases of the
+  // rule and the version its wording bumped to are pinned here.
+  const sense: MeaningSense = {
+    headword: "cucina",
+    recordId: 1,
+    pos: "verb",
+    definitionIndex: 0,
+    definition: DefinitionText.of("seconda persona singolare dell'imperativo presente di cucinare"),
+    otherDefinitions: [],
+  };
+  const request = meaningRequest(sense, Candidates.of([]));
+  assert.ok(Array.isArray(request.system));
+  const [block] = request.system;
+  assert.equal(block.type, "text");
+  for (const phrase of [
+    "plurale di",
+    "imperativo",
+    "seconda o terza persona",
+    "variante di",
+    "variante grafica",
+    "variante, vedi",
+    "grafia alternativa",
+    "keeps that inflection or spelling",
+    "lemma's meaning alone",
+    "different word that shares the headword",
+    "nome proprio di persona",
+    "male given name",
+    "female given name",
+    "do not give the name alone",
+  ]) {
+    assert.ok(block.text.includes(phrase), `SYSTEM lacks "${phrase}"`);
+  }
+  assert.equal(PROMPT_VERSION, "english-meaning/v2");
 });
 
 test("the candidates are the page's unplaced English, and a pick is one of them byte for byte", async () => {
