@@ -117,6 +117,10 @@ test("a gloss loses its trailing parentheticals, nested ones included, and is tr
   assert.equal(cleanGloss("tool (rarely))"), "tool (rarely))");
   assert.equal(cleanGloss("(figurative) wit"), "(figurative) wit");
   assert.equal(cleanGloss("salt (of the earth) mine"), "salt (of the earth) mine");
+  // An open `(` before a balanced suffix unbalances the whole string, so nothing is
+  // stripped; the ash gloss is a real pinned-extract gloss (review round 2, N2).
+  assert.equal(cleanGloss("tool (used (rarely)"), "tool (used (rarely)");
+  assert.equal(cleanGloss("narrow-leafed ash (tree (Fraxinus angustifolia)"), "narrow-leafed ash (tree (Fraxinus angustifolia)");
   // A gloss that is all parenthetical cleans to nothing, so it is never copied.
   assert.equal(cleanGloss("(uncountable)"), "");
   assert.equal(cleanGloss("(x) (y)"), "");

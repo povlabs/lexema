@@ -100,15 +100,27 @@ export function cleanGloss(gloss: string): string {
   }
 }
 
-/** `text` without its trailing parenthetical, `(…)` balanced from the end, or `text` itself when it does not end in one or its parentheses never balance. */
+/**
+ * `text` without its trailing parenthetical, or `text` itself when it does not
+ * end in one or the parentheses of the whole string do not balance. The scan
+ * walks the whole string from the end, remembers the rightmost cut where a
+ * `(…)` closes against the end, and returns the text unchanged when an
+ * unmatched `(` has driven the depth negative or an unmatched `)` leaves it
+ * above zero: `tool (used (rarely)` keeps its open parenthesis.
+ */
 function withoutTrailingParenthetical(text: string): string {
   if (!text.endsWith(")")) return text;
   let depth = 0;
+  let cut = -1;
   for (let at = text.length - 1; at >= 0; at -= 1) {
     if (text[at] === ")") depth += 1;
-    else if (text[at] === "(" && (depth -= 1) === 0) return text.slice(0, at);
+    else if (text[at] === "(") {
+      depth -= 1;
+      if (depth < 0) return text;
+      if (depth === 0 && cut < 0) cut = at;
+    }
   }
-  return text;
+  return depth === 0 && cut >= 0 ? text.slice(0, cut) : text;
 }
 
 /** A cleaned gloss that a meaning may carry: non-empty, within MAX_ENGLISH, one line. */
