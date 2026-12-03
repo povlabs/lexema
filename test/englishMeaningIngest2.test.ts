@@ -16,7 +16,9 @@
 // * a key another run stores between the planning reads and the INSERT
 //   itself is skipped, never credited to this write (round 6's finding);
 // * every wrangler the ingest starts runs with its metrics off, whatever
-//   the caller's environment says (round 6's finding).
+//   the caller's environment says (round 6's finding), and so does its first
+//   real subprocess on a cold Miniflare cache, which fetches no `Request.cf`
+//   metadata (round 7's finding).
 //
 // Read over the development fixture, seeded the way `pnpm run seed:dev`
 // seeds D1, against local D1s whose one file sits where `dictionaryFile`
@@ -25,13 +27,14 @@
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { planIngest, readAnswers, readPlan, type AnswerRow } from "../src/englishMeaning/meaningIngest.js";
-import { main as ingestMain, type Environment } from "../src/englishMeaning/meaningIngestCli.js";
+import { main as ingestMain, OFFLINE_WRANGLER_ENV, type Environment } from "../src/englishMeaning/meaningIngestCli.js";
 import { type CopySense } from "../src/englishMeaning/meaningCopy.js";
 import type { MeaningSense } from "../src/englishMeaning/englishMeaning.js";
 import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meaningPages.js";
@@ -420,7 +423,7 @@ test("the write keeps the accepted English byte for byte through the real local 
   // One harmless read first, so Wrangler creates the SQLite file where it
   // keys it; the seeded fixture then lands at that path, and no stale WAL
   // from the creating run survives beside it.
-  new LocalSeedTarget(webWrangler, real).execute(["--command=SELECT 1"], true);
+  new LocalSeedTarget(webWrangler, real).execute(["--json", "--command=SELECT 1"], true);
   const objectDir = join(real, "v3", "d1", "miniflare-D1DatabaseObject");
   const [created] = (await readdir(objectDir)).filter((name) => name.endsWith(".sqlite") && name !== "metadata.sqlite");
   assert.ok(created !== undefined, "Wrangler created its local D1 file");
@@ -493,4 +496,84 @@ test("the write keeps the accepted English byte for byte through the real local 
   } finally {
     stored.close();
   }
+});
+
+// The suite's own offline settings, set once before any test starts, so no
+// real Wrangler a test's setup starts (the real-writer test's first SELECT)
+// runs under a caller that sends metrics or fetches `Request.cf`. The tests
+// of the ingest's own settings below unset them for the call they check.
+const savedOffline = new Map<string, string | undefined>();
+before(() => {
+  for (const [name, value] of Object.entries(OFFLINE_WRANGLER_ENV)) {
+    savedOffline.set(name, process.env[name]);
+    process.env[name] = value;
+  }
+});
+after(() => {
+  for (const [name, value] of savedOffline) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+/** Runs `body` with the offline settings (and NODE_ENV) set to `values`, `undefined` meaning absent, and puts them back. */
+async function withEnv(values: Record<string, string | undefined>, body: () => Promise<void>): Promise<void> {
+  const saved = Object.keys(values).map((name) => [name, process.env[name]] as const);
+  for (const [name, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  try {
+    await body();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+test("every wrangler the ingest starts runs with the Request.cf fetch off too, whatever the caller's environment says", async () => {
+  const [sale] = await pagesOf("sale");
+  for (const [name, caller] of [["absent", undefined], ["true", "true"]] as [string, string | undefined][]) {
+    const { d1, state } = await stubState(`cf-${name}-state`);
+    const answersFile = join(dir, `cf-${name}-answers.jsonl`);
+    const planFile = join(dir, `cf-${name}-plan.jsonl`);
+    await writeFile(answersFile, answersText([answerRow(sale.senses[0])]));
+    await writeFile(planFile, `${JSON.stringify(agentSense(sale.senses[0], []))}\n`);
+    const observed: string[] = [];
+    const wrangler: Wrangler = (args, capture) => {
+      observed.push(`${process.env.WRANGLER_SEND_METRICS}/${process.env.CLOUDFLARE_CF_FETCH_ENABLED}`);
+      return d1.wrangler(args, capture);
+    };
+    await withEnv({ WRANGLER_SEND_METRICS: caller, CLOUDFLARE_CF_FETCH_ENABLED: caller }, async () => {
+      const environment: Environment = { env: { SEED_STATE: state }, wrangler, now: () => NOW, log: () => {} };
+      const written = await ingestMain(["write", "--answers", answersFile, "--plan", planFile, "--out", join(dir, `cf-${name}-out`)], environment);
+      assert.equal(written.status, 0, written.out);
+      assert.ok(observed.length > 0, "the ingest started wrangler");
+      assert.ok(observed.every((seen) => seen === "false/false"), `every wrangler call observes false/false, not ${JSON.stringify(observed)}`);
+      assert.equal(process.env.WRANGLER_SEND_METRICS, caller, "the caller's own metrics value survives the ingest");
+      assert.equal(process.env.CLOUDFLARE_CF_FETCH_ENABLED, caller, "the caller's own fetch value survives the ingest");
+    });
+  }
+});
+
+test("the first real wrangler of an ingest under a caller with no opt-outs, on a cold Miniflare cache, fetches no Request.cf metadata", async () => {
+  // The real Wrangler, local D1, an empty Miniflare cache directory: a run
+  // that fetched `Request.cf` would leave a `cf.json` in it. The caller sets
+  // no opt-out at all, and NODE_ENV is not `test` (which would skip the fetch).
+  const cache = join(dir, "cold-miniflare-cache");
+  await mkdir(cache, { recursive: true });
+  const state = join(dir, "cold-state");
+  await withEnv(
+    { WRANGLER_SEND_METRICS: undefined, CLOUDFLARE_CF_FETCH_ENABLED: undefined, NODE_ENV: undefined, MINIFLARE_CACHE_DIR: cache },
+    async () => {
+      // The write's first act is the preflight read through real Wrangler;
+      // the files after it are never reached, as the state holds no dictionary.
+      const environment: Environment = { env: { SEED_STATE: state }, wrangler: webWrangler, now: () => NOW, log: () => {} };
+      await ingestMain(["write", "--answers", join(dir, "none-answers.jsonl"), "--plan", join(dir, "none-plan.jsonl")], environment).catch(() => undefined);
+    },
+  );
+  assert.ok(existsSync(join(state, "v3", "d1")), "the real Wrangler ran against the state");
+  assert.deepEqual(await readdir(cache), [], "no Request.cf cache was written: nothing was fetched");
 });

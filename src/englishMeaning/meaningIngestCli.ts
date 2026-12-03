@@ -96,25 +96,34 @@ async function readDictionary(state: string, headwords: readonly string[]): Prom
 }
 
 /**
- * Every wrangler call this ingest makes, made to run with Wrangler's metrics
- * off: `WRANGLER_SEND_METRICS=false`, as the other wrangler spawners already
- * send it (src/db/productionD1.ts, src/readerReport/reportIssuesCli.ts).
- * This command sends nothing to a network, and a wrangler run would
- * otherwise report usage on its own the first time it runs. The variable is
- * set around each call — `webWrangler`'s child inherits the process
- * environment as it spawns (src/import/seedTarget.ts) — and restored once
- * the call ends, so whatever the caller's environment says, every
- * subprocess observes `false` and the caller's own value survives.
+ * The settings that keep a local wrangler run off the network: Wrangler's
+ * metrics (`WRANGLER_SEND_METRICS=false`, as the other wrangler spawners send
+ * it: src/db/productionD1.ts, src/readerReport/reportIssuesCli.ts) and
+ * Miniflare's `Request.cf` metadata fetch (`CLOUDFLARE_CF_FETCH_ENABLED=false`),
+ * which a local D1 run makes on its own when its cache holds no `cf.json`
+ * (a cold cache), whatever the metrics setting says.
  */
-function metricsOff(wrangler: Wrangler): Wrangler {
+export const OFFLINE_WRANGLER_ENV = { WRANGLER_SEND_METRICS: "false", CLOUDFLARE_CF_FETCH_ENABLED: "false" } as const;
+
+/**
+ * Every wrangler call this ingest makes, made to run offline with the
+ * settings above. They are set around each call, because `webWrangler`'s
+ * child inherits the process environment as it spawns
+ * (src/import/seedTarget.ts), and restored once the call ends, so whatever
+ * the caller's environment says, every subprocess observes `false` and the
+ * caller's own values survive.
+ */
+export function offlineWrangler(wrangler: Wrangler): Wrangler {
   return (args, capture) => {
-    const saved = process.env.WRANGLER_SEND_METRICS;
-    process.env.WRANGLER_SEND_METRICS = "false";
+    const saved = Object.keys(OFFLINE_WRANGLER_ENV).map((name) => [name, process.env[name]] as const);
+    Object.assign(process.env, OFFLINE_WRANGLER_ENV);
     try {
       return wrangler(args, capture);
     } finally {
-      if (saved === undefined) delete process.env.WRANGLER_SEND_METRICS;
-      else process.env.WRANGLER_SEND_METRICS = saved;
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   };
 }
@@ -170,9 +179,9 @@ export async function main(args: readonly string[], environment: Environment = d
   const out = options.get("out") === undefined ? undefined : resolve(options.get("out") as string);
 
   const state = stateOf(environment.env);
-  // Every wrangler this command starts runs with its metrics off, whatever
-  // the caller's environment says.
-  const wrangler = metricsOff(environment.wrangler);
+  // Every wrangler this command starts runs offline (no metrics, no `Request.cf`
+  // fetch), whatever the caller's environment says.
+  const wrangler = offlineWrangler(environment.wrangler);
   if (command === "write") {
     // The preflight also refuses a table whose stored definition is not
     // schema.sql's, an old #936 layout the insert would fail on: `update:upgrade` rebuilds it (#937).
