@@ -12,7 +12,11 @@
 //   candidates authorizes no pick at all;
 // * generatedAt is compared at the precision it was written with;
 // * two writes with one clock never share an output file, and the success
-//   line counts the rows the write itself inserted.
+//   line counts the rows the write itself inserted;
+// * a key another run stores between the planning reads and the INSERT
+//   itself is skipped, never credited to this write (round 6's finding);
+// * every wrangler the ingest starts runs with its metrics off, whatever
+//   the caller's environment says (round 6's finding).
 //
 // Read over the development fixture, seeded the way `pnpm run seed:dev`
 // seeds D1, against local D1s whose one file sits where `dictionaryFile`
@@ -34,7 +38,7 @@ import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meanin
 import { PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
 import { type MeaningRow } from "../src/englishMeaning/meaningStore.js";
 import { seedSql } from "../src/import/seedSql.js";
-import { LocalSeedTarget, webWrangler } from "../src/import/seedTarget.js";
+import { LocalSeedTarget, webWrangler, type Wrangler } from "../src/import/seedTarget.js";
 import { fromNodeSqlite } from "../src/lookup/database.js";
 import { dictionaryFile } from "../src/lookup/localDictionary.js";
 import { dictionaryTables } from "../src/lookup/served.js";
@@ -324,6 +328,87 @@ test("the success line counts the rows the write itself inserted: a row another 
     assert.deepEqual([ours.english, ours.model], ["briny", MODEL]);
   } finally {
     read.close();
+  }
+});
+
+test("a key another run stores between the planning reads and the INSERT itself is skipped, never credited", async () => {
+  const [sale] = await pagesOf("sale");
+  const plan = [agentSense(sale.senses[0], [])];
+  const { d1, state } = await stubState("interleaved-state");
+  const answersFile = join(dir, "interleaved-answers.jsonl");
+  const planFile = join(dir, "interleaved-plan.jsonl");
+  await writeFile(answersFile, answersText([answerRow(sale.senses[0])]));
+  await writeFile(planFile, `${JSON.stringify(plan[0])}\n`);
+  // The other invocation's write lands after every read this one made and
+  // immediately before its INSERT: the hook fires when the ingest hands its
+  // SQL file to Wrangler, the last step before the statement runs, and
+  // commits the same planned key from a second connection.
+  const wrangler: Wrangler = (args, capture) => {
+    if (args.includes("--file")) {
+      const db = d1.open();
+      try {
+        db.exec(
+          `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id) ` +
+            `VALUES ('sale', '${sale.senses[0].definition.sha256}', 'salt', 'picked', 'other-run', '${PROMPT_VERSION}', '2026-12-03T11:00:00.000Z', 'ses_other')`,
+        );
+      } finally {
+        db.close();
+      }
+    }
+    return d1.wrangler(args, capture);
+  };
+  const environment: Environment = { env: { SEED_STATE: state }, wrangler, now: () => NOW, log: () => {} };
+  const written = await ingestMain(["write", "--answers", answersFile, "--plan", planFile, "--out", join(dir, "interleaved-out")], environment);
+  assert.equal(written.status, 0, written.out);
+  assert.match(written.out, /answers: 1 line\(s\): 1 stored, 0 held, 0 duplicate, 0 conflict, 0 refused/);
+  // Planned one, inserted none: the other run's row won the ON CONFLICT once
+  // every read was done, and the success line says so instead of claiming it.
+  assert.ok(written.out.includes("wrote 0 meaning(s) to english_meaning, skipped 1 as already stored at write time"));
+  // The other run's row survives as it wrote it: this write stored nothing.
+  const read = d1.open();
+  try {
+    const rows = read.prepare("SELECT english, model, batch_id FROM english_meaning WHERE headword = 'sale'").all() as unknown as {
+      english: string;
+      model: string;
+      batch_id: string;
+    }[];
+    assert.equal(rows.length, 1);
+    assert.deepEqual([rows[0].english, rows[0].model, rows[0].batch_id], ["salt", "other-run", "ses_other"]);
+  } finally {
+    read.close();
+  }
+});
+
+test("every wrangler the ingest starts runs with its metrics off, whatever the caller's environment says", async () => {
+  const [sale] = await pagesOf("sale");
+  // Two callers: one whose environment holds no opt-out at all, one whose own
+  // says true. Every wrangler call must observe false either way, and the
+  // caller's own value must survive the ingest.
+  for (const [name, value] of [["absent", undefined], ["true", "true"]] as [string, string | undefined][]) {
+    const { d1, state } = await stubState(`metrics-${name}-state`);
+    const answersFile = join(dir, `metrics-${name}-answers.jsonl`);
+    const planFile = join(dir, `metrics-${name}-plan.jsonl`);
+    await writeFile(answersFile, answersText([answerRow(sale.senses[0])]));
+    await writeFile(planFile, `${JSON.stringify(agentSense(sale.senses[0], []))}\n`);
+    const observed: (string | undefined)[] = [];
+    const wrangler: Wrangler = (args, capture) => {
+      observed.push(process.env.WRANGLER_SEND_METRICS);
+      return d1.wrangler(args, capture);
+    };
+    const saved = process.env.WRANGLER_SEND_METRICS;
+    if (value === undefined) delete process.env.WRANGLER_SEND_METRICS;
+    else process.env.WRANGLER_SEND_METRICS = value;
+    try {
+      const environment: Environment = { env: { SEED_STATE: state }, wrangler, now: () => NOW, log: () => {} };
+      const written = await ingestMain(["write", "--answers", answersFile, "--plan", planFile, "--out", join(dir, `metrics-${name}-out`)], environment);
+      assert.equal(written.status, 0, written.out);
+      assert.ok(observed.length > 0, "the ingest started wrangler");
+      assert.ok(observed.every((seen) => seen === "false"), `every wrangler call observes false, not ${JSON.stringify(observed)}`);
+      assert.equal(process.env.WRANGLER_SEND_METRICS, value, "the caller's own value survives the ingest");
+    } finally {
+      if (saved === undefined) delete process.env.WRANGLER_SEND_METRICS;
+      else process.env.WRANGLER_SEND_METRICS = saved;
+    }
   }
 });
 

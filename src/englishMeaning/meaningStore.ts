@@ -88,12 +88,16 @@ const blobOf = (text: string): string => `CAST(X'${Buffer.from(text, "utf8").toS
  * blob instead, so what D1 stores is the text the ingest accepted, byte for
  * byte. The ingest refuses text that cannot be carried at all
  * (src/englishMeaning/meaningIngest.ts), so every blob decodes as written.
- * `insertSql` keeps its own callers: this writer's path is the ingest's.
+ * The `RETURNING` clause makes the statement answer the rows this INSERT
+ * itself stored, on the connection that ran it: the only count a writer may
+ * claim, when another run can win a key between the read that planned the
+ * write and the INSERT itself. `insertSql` keeps its own callers: this
+ * writer's path is the ingest's.
  */
 export function blobInsertSql(meanings: readonly StoredMeaning[]): string {
   if (meanings.length === 0) return "";
   const rows = meanings.map((stored) => valuesOf(stored).map((value) => (value === null ? "NULL" : blobOf(value))).join(", "));
-  return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n`;
+  return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING RETURNING headword, definition_sha256;\n`;
 }
 
 /** The SELECT for the rows of `headwords`. */
