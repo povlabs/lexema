@@ -34,7 +34,7 @@ import { PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
 import * as store from "../src/englishMeaning/meaningStore.js";
 import * as apply from "../src/update/apply.js";
 import { seedSql } from "../src/import/seedSql.js";
-import { LocalSeedTarget, webWrangler, type Wrangler } from "../src/import/seedTarget.js";
+import { LocalSeedTarget, webWrangler, WranglerFailed, type Wrangler } from "../src/import/seedTarget.js";
 import { fromNodeSqlite } from "../src/lookup/database.js";
 import { dictionaryFile } from "../src/lookup/localDictionary.js";
 import { dictionaryTables } from "../src/lookup/served.js";
@@ -442,7 +442,7 @@ test("T8 a failing later statement leaves no row, through the real local Wrangle
     const { answersFile, planFile } = await fillFiles("t8-ingest", chosen);
     const out = join(dir, "t8-ingest-out");
     const environment: Environment = { env: { SEED_STATE: state }, wrangler: webWrangler, now: () => NOW, log: () => {} };
-    await assert.rejects(ingestMain(["write", "--answers", answersFile, "--plan", planFile, "--out", out], environment));
+    await assert.rejects(ingestMain(["write", "--answers", answersFile, "--plan", planFile, "--out", out], environment), /forced/);
     assertBounded(await keptSql(out, "ingested-"), INGEST_TAIL);
     assert.equal(countRows(new DatabaseSync(file)), 0, "the ingest's earlier statements were rolled back");
   }
@@ -463,7 +463,8 @@ test("T8 a failing later statement leaves no row, through the real local Wrangle
     db.exec(`CREATE TRIGGER forced_failure BEFORE INSERT ON english_meaning WHEN NEW.headword = '${last.replaceAll("'", "''")}' BEGIN SELECT RAISE(ABORT, 'forced'); END`);
     db.close();
     const out = join(dir, "t8-copy-out");
-    await assert.rejects(copyMain(["write", ...words, "--extract", extract, "--out", out], environment));
+    // The copy's run does not capture Wrangler's output (the trigger's "forced" goes to the terminal): its failure is the file's.
+    await assert.rejects(copyMain(["write", ...words, "--extract", extract, "--out", out], environment), (error) => error instanceof WranglerFailed && error.message.includes("--file"));
     const sql = await keptSql(out, "copied-");
     const statements = assertBounded(sql, COPY_TAIL);
     assert.ok(statements[statements.length - 1].includes(`'${last}'`), "the failing row is in the last statement");
