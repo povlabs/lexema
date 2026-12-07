@@ -9,7 +9,8 @@
 // `plan` reads the senses, tiers them and prints the counts, writing nothing
 // to the dictionary; with `--out` it also keeps every sense's plan as
 // `copy-plan.jsonl` there. `write` does the same, then stores each copied
-// meaning in `english_meaning` in one transaction. A key already held keeps
+// meaning in `english_meaning` in one transaction, one SQL file of INSERTs
+// each under D1's statement limit. A key already held keeps
 // its row, a key two or more copied-or-agent senses share is never copied
 // (src/englishMeaning/meaningCopy.ts), and a stored `english_meaning` unlike
 // schema.sql's sends `write` to `pnpm run update:upgrade` first (#937). Both
@@ -34,7 +35,7 @@ import { ENWIKTIONARY_EXTRACT, extractArchive, extractRecords, type ExtractPin }
 import { addRecord, entryKey, RULE_VERSION, type EnglishSense } from "./enwiktionaryMeaning.js";
 import { countsOf, planCopy, type CopyPlan, type CopySense } from "./meaningCopy.js";
 import { readMeaningPages } from "./meaningPages.js";
-import { byKey, insertSql, MEANING_TABLE, type MeaningRow } from "./meaningStore.js";
+import { byKey, insertStatements, MEANING_TABLE, type MeaningRow } from "./meaningStore.js";
 
 const USAGE = [
   "usage: pnpm run meanings:copy plan <word>... | --all [--extract <file>] [--out <dir>]",
@@ -180,8 +181,10 @@ export async function main(args: readonly string[], environment: Environment = d
   const dir = out ?? resolve(".data/english-meanings");
   await mkdir(dir, { recursive: true });
   const file = join(dir, `copied-${environment.now().toISOString().replaceAll(":", "")}.sql`);
-  await writeFile(file, insertSql(plan.copied));
-  // One file, one transaction: if any row fails, D1 keeps none of them.
+  // The whole plan's copies, split only now into INSERTs each under D1's
+  // statement limit: one file, one transaction, so if any row fails, D1
+  // keeps none of them.
+  await writeFile(file, insertStatements(plan.copied).join(""));
   target.execute(["--file", file], false);
   return { out: [...lines, `wrote ${plan.copied.length} copied meaning(s) to ${MEANING_TABLE}`].join("\n"), status: 0 };
 }

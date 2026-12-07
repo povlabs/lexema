@@ -4,6 +4,7 @@
 // imported row.
 
 import { literal } from "../import/seedSql.js";
+import { inRuns, MAX_STATEMENT_BYTES } from "../update/apply.js";
 import { pageUrlOf } from "./enwiktionaryMeaning.js";
 import { keyText, type GeneratedMeaning, type MeaningKey } from "./englishMeaning.js";
 
@@ -55,22 +56,52 @@ const valuesOf = (stored: StoredMeaning | CopiedMeaning): (string | null)[] =>
     ? [stored.key.headword, stored.key.definitionSha256, stored.english, "copied", null, null, stored.generatedAt, null, stored.ruleVersion, stored.extractSha256, stored.sourceUrl]
     : [stored.key.headword, stored.key.definitionSha256, stored.meaning.english, stored.meaning.origin, stored.model, stored.promptVersion, stored.generatedAt, stored.batchId, null, null, null];
 
+const HEAD = `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  `;
+
 /**
- * One transaction's SQL writing `meanings`. A copied meaning is credited to
- * its own headword's page (`pageUrlOf`), so another word's URL is refused
- * before anything is written. A key already held keeps its row: collecting a
- * batch twice writes nothing the second time, and a meaning is replaced only
- * by deleting it, never by a later run.
+ * `tuples` as INSERT statements of at most `MAX_STATEMENT_BYTES` each, the
+ * bound src/update/apply.ts keeps under D1's 100 KB statement limit
+ * (SQLITE_TOOBIG): each statement is rendered as one INSERT always was, its
+ * own `tail` included. A single tuple too big for a statement of its own is
+ * refused, naming its key, before any statement is returned.
  */
-export function insertSql(meanings: readonly (StoredMeaning | CopiedMeaning)[]): string {
-  if (meanings.length === 0) return "";
-  const rows = meanings.map((stored) => {
+function boundedStatements(tuples: readonly { key: MeaningKey; tuple: string }[], tail: string): string[] {
+  const room = MAX_STATEMENT_BYTES - Buffer.byteLength(HEAD) - Buffer.byteLength(tail);
+  // 6 bytes a tuple: its `(` and `)`, and the `,\n  ` that follows all but the last.
+  return inRuns(tuples, room, ({ tuple }) => Buffer.byteLength(tuple) + 6).map((run) => {
+    const statement = `${HEAD}(${run.map(({ tuple }) => tuple).join("),\n  (")})${tail}`;
+    if (Buffer.byteLength(statement) > MAX_STATEMENT_BYTES) {
+      // Only a tuple standing alone can overflow: `inRuns` lets one exceed the room.
+      const [{ key }] = run;
+      throw new Error(`the meaning of "${key.headword}" (${key.definitionSha256}) is too big for one INSERT of at most ${MAX_STATEMENT_BYTES} bytes`);
+    }
+    return statement;
+  });
+}
+
+/**
+ * One transaction's SQL writing `meanings`, as INSERT statements each within
+ * `MAX_STATEMENT_BYTES`, for one SQL file a single `wrangler d1 execute
+ * --file` runs as one transaction. A copied meaning is credited to its own
+ * headword's page (`pageUrlOf`), so another word's URL is refused before
+ * any statement is made, whichever statement its row would fall in. A key
+ * already held keeps its row: collecting a batch twice writes nothing the
+ * second time, and a meaning is replaced only by deleting it, never by a
+ * later run.
+ */
+export function insertStatements(meanings: readonly (StoredMeaning | CopiedMeaning)[]): string[] {
+  const tuples = meanings.map((stored) => {
     if (isCopied(stored) && stored.sourceUrl !== pageUrlOf(stored.key.headword)) {
       throw new Error(`a copied meaning of "${stored.key.headword}" is credited to another page: ${stored.sourceUrl}`);
     }
-    return valuesOf(stored).map((value) => literal(value)).join(", ");
+    return { key: stored.key, tuple: valuesOf(stored).map((value) => literal(value)).join(", ") };
   });
-  return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n`;
+  return boundedStatements(tuples, "\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n");
+}
+
+/** `insertStatements` as the text of one SQL file: one statement, byte for byte as before, while the rows fit one. */
+export function insertSql(meanings: readonly (StoredMeaning | CopiedMeaning)[]): string {
+  return insertStatements(meanings).join("");
 }
 
 /**
@@ -81,23 +112,24 @@ const blobOf = (text: string): string => `CAST(X'${Buffer.from(text, "utf8").toS
 
 /**
  * One transaction's SQL writing the ingest's `meanings` through the local D1
- * file writer, whose transport reads the file as SQL text before running it:
- * Wrangler strips a `BEGIN TRANSACTION;` it finds anywhere in that text —
- * inside a quoted string as much as outside it — and a NUL breaks its SQL
- * parsing on the whole statement. Every string here is its bytes as a hex
- * blob instead, so what D1 stores is the text the ingest accepted, byte for
- * byte. The ingest refuses text that cannot be carried at all
- * (src/englishMeaning/meaningIngest.ts), so every blob decodes as written.
- * The `RETURNING` clause makes the statement answer the rows this INSERT
+ * file writer, as INSERT statements each within `MAX_STATEMENT_BYTES`, all
+ * in the one SQL file a single `wrangler d1 execute --file` runs as one
+ * transaction. That writer's transport reads the file as SQL text before
+ * running it: Wrangler strips a `BEGIN TRANSACTION;` it finds anywhere in
+ * that text — inside a quoted string as much as outside it — and a NUL
+ * breaks its SQL parsing on the whole statement. Every string here is its
+ * bytes as a hex blob instead, so what D1 stores is the text the ingest
+ * accepted, byte for byte. The ingest refuses text that cannot be carried at
+ * all (src/englishMeaning/meaningIngest.ts), so every blob decodes as
+ * written. Every statement's `RETURNING` clause makes it answer the rows it
  * itself stored, on the connection that ran it: the only count a writer may
  * claim, when another run can win a key between the read that planned the
- * write and the INSERT itself. `insertSql` keeps its own callers: this
- * writer's path is the ingest's.
+ * write and the INSERT itself. `insertStatements` keeps its own callers:
+ * this writer's path is the ingest's.
  */
-export function blobInsertSql(meanings: readonly StoredMeaning[]): string {
-  if (meanings.length === 0) return "";
-  const rows = meanings.map((stored) => valuesOf(stored).map((value) => (value === null ? "NULL" : blobOf(value))).join(", "));
-  return `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  (${rows.join("),\n  (")})\nON CONFLICT (headword, definition_sha256) DO NOTHING RETURNING headword, definition_sha256;\n`;
+export function blobInsertStatements(meanings: readonly StoredMeaning[]): string[] {
+  const tuples = meanings.map((stored) => ({ key: stored.key, tuple: valuesOf(stored).map((value) => (value === null ? "NULL" : blobOf(value))).join(", ") }));
+  return boundedStatements(tuples, "\nON CONFLICT (headword, definition_sha256) DO NOTHING RETURNING headword, definition_sha256;\n");
 }
 
 /** The SELECT for the rows of `headwords`. */
