@@ -630,7 +630,7 @@ test("T11 the ingest builder splits exactly at the bound: below and at 65,536 by
   assert.equal(limit, 65_536);
   // Hex blobs grow by two bytes a character, so 65,535 and 65,537 are out of reach: 65,534 is just below, 65,538 just above.
   const seen = new Set<number>();
-  for (const target of [limit - 1, limit, limit + 1]) {
+  for (const target of [limit - 1, limit, limit + 2]) {
     const { rows, bytes } = rowsOfBytes(storedRow, ingestOneInsert, target, 2);
     if (seen.has(bytes)) continue;
     seen.add(bytes);

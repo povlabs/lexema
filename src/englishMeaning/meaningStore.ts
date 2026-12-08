@@ -67,8 +67,13 @@ const HEAD = `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  `;
  */
 function boundedStatements(tuples: readonly { key: MeaningKey; tuple: string }[], tail: string): string[] {
   const room = MAX_STATEMENT_BYTES - Buffer.byteLength(HEAD) - Buffer.byteLength(tail);
-  // 6 bytes a tuple: its `(` and `)`, and the `,\n  ` that follows all but the last.
-  return inRuns(tuples, room, ({ tuple }) => Buffer.byteLength(tuple) + 6).map((run) => {
+  // A run of n tuples is rendered `(t1),\n  (t2)…`: n tuples, 2n parentheses
+  // and n−1 separators of `,\n  ` (4 bytes), so 6n − 4 bytes besides the
+  // tuples. `inRuns` counts from 2 and charges 6 a tuple, n·6 + 2, which is
+  // exactly 6 more than the rendered run. Adding 6 to its budget makes the
+  // split follow the rendered bytes exactly: a statement that fits the bound
+  // is never split. The check after rendering still refuses a statement over it.
+  return inRuns(tuples, room + 6, ({ tuple }) => Buffer.byteLength(tuple) + 6).map((run) => {
     const statement = `${HEAD}(${run.map(({ tuple }) => tuple).join("),\n  (")})${tail}`;
     if (Buffer.byteLength(statement) > MAX_STATEMENT_BYTES) {
       // Only a tuple standing alone can overflow: `inRuns` lets one exceed the room.
