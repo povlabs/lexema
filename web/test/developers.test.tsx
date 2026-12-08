@@ -835,6 +835,17 @@ test("rendered for the live and local hosts, every link to another site and ever
   }
 });
 
+test("the Attribution guide credits English meanings copied from the English Wiktionary to their own en.wiktionary page, under CC BY-SA 4.0 (#933, ADR 0038 rule 7)", () => {
+  const attribution = renderToStaticMarkup(<DeveloperDocs page={{ kind: "guide", guide: "attribution" }} signUp="open" origins={originsOf("developers.lexema.fyi")} />);
+  const paragraph = [...attribution.matchAll(/<p\b[^>]*>(.*?)<\/p>/gs)].map((match) => match[1]).find((text) => text.includes("English meanings copied"));
+  assert.ok(paragraph, "the Attribution guide has the copied-meanings paragraph");
+  assert.match(paragraph, /English Wiktionary/);
+  assert.ok(paragraph.includes("<code"), "licence and page are set as code, as elsewhere in the guide");
+  assert.match(paragraph, /CC BY-SA 4\.0/);
+  assert.ok(paragraph.includes("https://en.wiktionary.org/wiki/&lt;word&gt;#Italian"), "the per-meaning page URL with #Italian");
+  assert.match(paragraph, /no revision/);
+});
+
 /**
  * The App Router page file a developer-site link is served from, with the
  * params its dynamic segments take: the link goes through `destinationOf` as

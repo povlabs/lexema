@@ -45,7 +45,7 @@ import { SITE_LIMITS } from "./siteLimits.ts";
 import { RATE_WINDOW_SECONDS } from "@/worker/api/keyLimits.ts";
 import { FakeRateLimit, TestMetering } from "./metering.ts";
 import { SURFACE_ROUTE, wordPage } from "@/lib/dictionary/wordPage.ts";
-import { copiedMeaningAttribution, suggestionsOf } from "@/worker/api/lookupAnswer.ts";
+import { copiedMeaningAttribution, meaningAttribution, suggestionsOf } from "@/worker/api/lookupAnswer.ts";
 
 const REPO = fileURLToPath(new URL("../..", import.meta.url));
 const RELEASE = "it-api-test";
@@ -189,6 +189,27 @@ test("an English meaning copied from the pinned extract is credited to the en.wi
     source: "Wiktionary",
     source_url: "https://en.wiktionary.org/wiki/andare#Italian",
   });
+});
+
+test("a stored English meaning row's credit: a copied row's own en.wiktionary page, a picked or written row none (#933, ADR 0038 rule 7)", () => {
+  assert.deepEqual(meaningAttribution({ origin: "copied", source_url: "https://en.wiktionary.org/wiki/andare#Italian" }), {
+    licence: "CC BY-SA 4.0",
+    licence_url: "https://creativecommons.org/licenses/by-sa/4.0/",
+    source: "Wiktionary",
+    source_url: "https://en.wiktionary.org/wiki/andare#Italian",
+  });
+  // The row's own URL, not one built from another field.
+  assert.deepEqual(meaningAttribution({ origin: "copied", source_url: "https://en.wiktionary.org/wiki/casa_editrice#Italian" }), {
+    licence: "CC BY-SA 4.0",
+    licence_url: "https://creativecommons.org/licenses/by-sa/4.0/",
+    source: "Wiktionary",
+    source_url: "https://en.wiktionary.org/wiki/casa_editrice#Italian",
+  });
+  assert.equal(meaningAttribution({ origin: "picked" }), undefined);
+  assert.equal(meaningAttribution({ origin: "written", source_url: null }), undefined);
+  // Checked by `pnpm --filter @lexema/web typecheck`, not at runtime: a copied row must carry its page URL.
+  // @ts-expect-error - a `copied` row without a `source_url` is not a valid row
+  meaningAttribution({ origin: "copied" });
 });
 
 /** Every spelling `findNearby` offers, in the order the answer lists them. */

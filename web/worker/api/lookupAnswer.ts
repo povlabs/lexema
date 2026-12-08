@@ -370,7 +370,7 @@ const citedRevisionAttribution = (cites: CitedRevision): AttributionJson => ({
  * extract by rule `enwiktionary-meaning/v2` (ADR 0038, #933): the Italian
  * section of the headword's en.wiktionary page, the `source_url` its row
  * carries, under CC BY-SA 4.0 as Wikizionario's is. Nothing serves copied
- * meanings yet; the reader that will hands it the row's own page URL.
+ * meanings yet; `meaningAttribution` hands it a copied row's own page URL.
  */
 export const copiedMeaningAttribution = (sourceUrl: string): AttributionJson => ({
   licence: "CC BY-SA 4.0",
@@ -378,6 +378,15 @@ export const copiedMeaningAttribution = (sourceUrl: string): AttributionJson => 
   source: "Wiktionary",
   source_url: sourceUrl,
 });
+
+/** An english_meaning row as far as its credit goes: a copied row carries its page, a picked or written one none (schema.sql CHECK). */
+export type MeaningCredit =
+  | { origin: "copied"; source_url: string }
+  | { origin: "picked" | "written"; source_url?: null };
+
+/** The credit a stored English meaning adds: a copied row's own en.wiktionary page (ADR 0038 rule 7); a picked or written row adds none. */
+export const meaningAttribution = (row: MeaningCredit): AttributionJson | undefined =>
+  row.origin === "copied" ? copiedMeaningAttribution(row.source_url) : undefined;
 
 /**
  * The credit of a cardinal rule `it-cardinal/v1` built: Lexema made it, by a
