@@ -537,3 +537,113 @@ test("T9 the statement builders: a bad credit in a later statement is refused, n
   };
   assert.throws(() => blobInsertStatements([hugeStored]), /enorme/);
 });
+
+// ---- finding 1 (review round 1): the byte budget is exact at the bound ----
+
+const HEAD = `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id, rule_version, extract_sha256, source_url) VALUES\n  `;
+
+/**
+ * Rows whose one INSERT, rendered as one INSERT always was, is exactly
+ * `target` bytes: full rows of `word`, then one more row whose English is
+ * padded a character at a time. `step` is the bytes one more character adds
+ * (copy literals 1, ingest hex blobs 2), so an odd target can be out of
+ * reach; the helper then takes the largest size up to it. The reference is
+ * rendered by the test itself, independently of the builders.
+ */
+function rowsOfBytes<Row>(make: (at: number, english: string) => Row, render: (rows: readonly Row[]) => string, target: number, step: number): { rows: Row[]; bytes: number } {
+  const rows: Row[] = [];
+  while (Buffer.byteLength(render([...rows, make(rows.length, "word")])) <= target) rows.push(make(rows.length, "word"));
+  assert.ok(rows.length > 0, "one row fits");
+  let pad = 0;
+  const padded = (): Row[] => [...rows.slice(0, -1), make(rows.length - 1, "word" + "z".repeat(pad))];
+  while (Buffer.byteLength(render([...rows.slice(0, -1), make(rows.length - 1, "word" + "z".repeat(pad + 1))])) <= target) pad += 1;
+  const bytes = Buffer.byteLength(render(padded()));
+  assert.ok(bytes <= target && bytes > target - step, `built ${bytes} bytes for a target of ${target}`);
+  return { rows: padded(), bytes };
+}
+
+/** The copy's one INSERT as it always was. */
+const copyOneInsert = (rows: readonly store.CopiedMeaning[]): string => {
+  const tuples = rows.map((row) =>
+    [row.key.headword, row.key.definitionSha256, row.english, "copied", null, null, row.generatedAt, null, row.ruleVersion, row.extractSha256, row.sourceUrl]
+      .map((value) => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`))
+      .join(", "),
+  );
+  return `${HEAD}(${tuples.join("),\n  (")})${COPY_TAIL}`;
+};
+
+/** The ingest's one INSERT as it always was, every string a hex blob. */
+const ingestOneInsert = (rows: readonly store.StoredMeaning[]): string => {
+  const blob = (text: string): string => `CAST(X'${Buffer.from(text, "utf8").toString("hex")}' AS TEXT)`;
+  const tuples = rows.map(
+    (row) =>
+      [row.key.headword, row.key.definitionSha256, row.meaning.english, row.meaning.origin, row.model, row.promptVersion, row.generatedAt, row.batchId].map(blob).join(", ") +
+      ", NULL, NULL, NULL",
+  );
+  return `${HEAD}(${tuples.join("),\n  (")})${INGEST_TAIL}`;
+};
+
+/** The row tuples of the statements of a file, each between its `(` and `)`, in order. */
+const tuplesIn = (sql: string, tail: string): string[] =>
+  (sql.match(/INSERT INTO english_meaning [\s\S]*?;\n(?=INSERT INTO english_meaning |$)/g) ?? [sql]).flatMap((statement) => {
+    assert.ok(statement.startsWith(HEAD) && statement.endsWith(tail));
+    return statement.slice(HEAD.length + 1, statement.length - tail.length - 1).split("),\n  (");
+  });
+
+/** A written meaning of `parola<at>` for the ingest builder. */
+const storedRow = (at: number, english: string): store.StoredMeaning => ({
+  key: { headword: `parola${at}`, definitionSha256: createHash("sha256").update(`k${at}`).digest("hex") },
+  meaning: { origin: "written", english } as store.StoredMeaning["meaning"],
+  model: MODEL,
+  promptVersion: PROMPT_VERSION,
+  generatedAt: "2026-12-08T11:00:00.000Z",
+  batchId: RUN,
+});
+
+/** A copied meaning of `parola<at>` for the copy builder. */
+const copiedRow = (at: number, english: string): store.CopiedMeaning => ({ ...copiedMeaning(`parola${at}`, at), english });
+
+test("T10 the copy builder splits exactly at the bound: below and at 65,536 bytes one INSERT byte-identical to the original, above it two", () => {
+  const insertStatements = builders.insertStatements as NonNullable<Builders["insertStatements"]>;
+  const limit = bound();
+  assert.equal(limit, 65_536);
+  for (const target of [limit - 1, limit, limit + 1]) {
+    const { rows, bytes } = rowsOfBytes(copiedRow, copyOneInsert, target, 1);
+    assert.equal(bytes, target);
+    const reference = copyOneInsert(rows);
+    const statements = insertStatements(rows);
+    if (target <= limit) {
+      assert.equal(statements.length, 1, `a copy INSERT of ${bytes} bytes fits one statement`);
+      assert.equal(statements[0], reference, `byte-identical to the original one INSERT at ${bytes} bytes`);
+      assert.equal(store.insertSql(rows), reference, `insertSql byte-identical at ${bytes} bytes`);
+    } else {
+      assert.equal(statements.length, 2, `a copy INSERT of ${bytes} bytes is two statements`);
+      for (const statement of statements) assert.ok(Buffer.byteLength(statement) <= limit, `every statement within ${limit} bytes`);
+      assert.deepEqual(tuplesIn(statements.join(""), COPY_TAIL), tuplesIn(reference, COPY_TAIL), "the same rows, in order");
+    }
+  }
+});
+
+test("T11 the ingest builder splits exactly at the bound: below and at 65,536 bytes one INSERT byte-identical to the original, above it two", () => {
+  const blobInsertStatements = builders.blobInsertStatements as NonNullable<Builders["blobInsertStatements"]>;
+  const limit = bound();
+  assert.equal(limit, 65_536);
+  // Hex blobs grow by two bytes a character, so 65,535 and 65,537 are out of reach: 65,534 is just below, 65,538 just above.
+  const seen = new Set<number>();
+  for (const target of [limit - 1, limit, limit + 1]) {
+    const { rows, bytes } = rowsOfBytes(storedRow, ingestOneInsert, target, 2);
+    if (seen.has(bytes)) continue;
+    seen.add(bytes);
+    const reference = ingestOneInsert(rows);
+    const statements = blobInsertStatements(rows);
+    if (bytes <= limit) {
+      assert.equal(statements.length, 1, `an ingest INSERT of ${bytes} bytes fits one statement`);
+      assert.equal(statements[0], reference, `byte-identical to the original one INSERT at ${bytes} bytes`);
+    } else {
+      assert.equal(statements.length, 2, `an ingest INSERT of ${bytes} bytes is two statements`);
+      for (const statement of statements) assert.ok(Buffer.byteLength(statement) <= limit, `every statement within ${limit} bytes`);
+      assert.deepEqual(tuplesIn(statements.join(""), INGEST_TAIL), tuplesIn(reference, INGEST_TAIL), "the same rows, in order");
+    }
+  }
+  assert.deepEqual([...seen].sort((a, b) => a - b), [limit - 2, limit, limit + 2]);
+});
