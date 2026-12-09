@@ -1,0 +1,9 @@
+# Attribution: english-meanings.jsonl
+
+[`english-meanings.jsonl`](english-meanings.jsonl) holds English meanings for Italian dictionary senses, one row per headword and definition hash (#933). Each row's `origin` says where its text came from.
+
+- **`copied`**: a gloss copied by rule `enwiktionary-meaning/v2` from the [English Wiktionary](https://en.wiktionary.org/), from a fixed [kaikki.org](https://kaikki.org/) extract of its Italian entries (built 2026-10-30 from dump `enwiktionary-20261001`, SHA-256 `f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11`). Each row credits the Italian section of its own word's page in `source_url` (`https://en.wiktionary.org/wiki/<word>#Italian`), as [ADR 0038](../.decisions/0038-kaikki-enwiktionary-fills-english-meanings.md) rule 7 requires; its authors are listed in that page's history.
+- **`picked`**: one of the English translations given on the word's page in the [Italian Wiktionary](https://it.wiktionary.org/) (Wikizionario), kept byte for byte.
+- **`written`**: Lexema's own text, written by a model. Each row records its `model`, `prompt_version`, `generated_at` and `batch_id`, as [ADR 0035](../.decisions/0035-lexema-writes-english-meanings-per-sense.md) rule 7 requires.
+
+Wiktionary text is published under the [Creative Commons Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0)](https://creativecommons.org/licenses/by-sa/4.0/). The `copied` and `picked` rows keep that licence. The Wiktionary-derived material is provided as is, without warranties of any kind, as [section 5 of the licence](https://creativecommons.org/licenses/by-sa/4.0/legalcode.en) provides. Wiktionary and the Wikimedia Foundation do not endorse Lexema. See [docs/LICENSING.md](../docs/LICENSING.md) for how Lexema handles Wiktionary-derived material.

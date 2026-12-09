@@ -520,6 +520,33 @@ write itself inserted. Both read and write only the local D1 in
 `SEED_STATE` (default `.data/seed-state`); a remote D1 is refused, and a
 dictionary seeded before the table needs `pnpm run update:upgrade` first.
 
+#### Load the committed meanings
+
+The filled meanings are committed as a snapshot,
+[`english-meanings/english-meanings.jsonl`](english-meanings/english-meanings.jsonl):
+one `english_meaning` row per line, its 11 columns in schema order, ordered
+by headword then definition hash. Its credit is
+[`english-meanings/ATTRIBUTION.md`](english-meanings/ATTRIBUTION.md).
+`load:english-meanings` writes it into the local D1 in `SEED_STATE` (default
+`.data/seed-state`) only; with `SEED_REMOTE` set it refuses before reading or
+writing anything. It is not a declared command, and no change declaration
+names it.
+
+```sh
+pnpm run load:english-meanings --plan-only
+pnpm run load:english-meanings
+```
+
+The rows the D1 does not hold yet go into one SQL file under
+`.data/english-meanings` (`--out` names another directory), as INSERTs each
+within D1's statement limit, run as one transaction. A key already held keeps
+its row; one that differs from the snapshot is kept and named. The rows are
+then read back and compared with the snapshot, column by column, so a second
+load writes nothing. `--plan-only` prints the counts as JSON and keeps the SQL
+file without writing to the database. A snapshot value holding a NUL or
+`BEGIN TRANSACTION` is refused, as is a dictionary whose table needs
+`pnpm run update:upgrade` first.
+
 ### Look at a pull request's Preview
 
 Each pull request's branch gets a Preview with all three sites, and one comment
@@ -722,6 +749,7 @@ src/
 web/                # the @lexema/web workspace: the Worker and the search page
 test/               # unit tests, plus the dataset-backed adapter test
 names/              # the committed Wikidata snapshot, `wikidata-names.jsonl` (docs/RUN_AN_IMPORT.md)
+english-meanings/   # the committed English meanings snapshot, `english-meanings.jsonl`, and its `ATTRIBUTION.md`; `pnpm run load:english-meanings`
 wikidata-words/     # the committed Wikidata word snapshot, `wikidata-words.jsonl`, and the words it is taken for, `words.txt` (docs/RUN_AN_IMPORT.md)
 fixtures/           # the checked forms and the local release metadata
 docs/               # how the importer, the lookup and the page work
