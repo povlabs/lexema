@@ -47,7 +47,8 @@ export type MeaningRow = {
   | { origin: "copied"; model: null; prompt_version: null; batch_id: null; rule_version: string; extract_sha256: string; source_url: string }
 );
 
-const COLUMNS = ["headword", "definition_sha256", "english", "origin", "model", "prompt_version", "generated_at", "batch_id", "rule_version", "extract_sha256", "source_url"] as const;
+/** The 11 columns of `english_meaning`, in schema.sql's order: the order every INSERT here and the committed snapshot (src/englishMeaning/meaningSnapshot.ts) write them in. */
+export const MEANING_COLUMNS = ["headword", "definition_sha256", "english", "origin", "model", "prompt_version", "generated_at", "batch_id", "rule_version", "extract_sha256", "source_url"] as const;
 
 const isCopied = (stored: StoredMeaning | CopiedMeaning): stored is CopiedMeaning => "ruleVersion" in stored;
 
@@ -56,7 +57,12 @@ const valuesOf = (stored: StoredMeaning | CopiedMeaning): (string | null)[] =>
     ? [stored.key.headword, stored.key.definitionSha256, stored.english, "copied", null, null, stored.generatedAt, null, stored.ruleVersion, stored.extractSha256, stored.sourceUrl]
     : [stored.key.headword, stored.key.definitionSha256, stored.meaning.english, stored.meaning.origin, stored.model, stored.promptVersion, stored.generatedAt, stored.batchId, null, null, null];
 
+const COLUMNS = MEANING_COLUMNS;
+
 const HEAD = `INSERT INTO ${MEANING_TABLE} (${COLUMNS.join(", ")}) VALUES\n  `;
+
+/** The tail of every plain INSERT here: a key already held keeps its row. */
+const KEEP_HELD_TAIL = "\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n";
 
 /**
  * `tuples` as INSERT statements of at most `MAX_STATEMENT_BYTES` each, the
@@ -101,7 +107,28 @@ export function insertStatements(meanings: readonly (StoredMeaning | CopiedMeani
     }
     return { key: stored.key, tuple: valuesOf(stored).map((value) => literal(value)).join(", ") };
   });
-  return boundedStatements(tuples, "\nON CONFLICT (headword, definition_sha256) DO NOTHING;\n");
+  return boundedStatements(tuples, KEEP_HELD_TAIL);
+}
+
+/**
+ * `insertStatements` for rows as the table holds them (`MeaningRow`), the
+ * rows the committed snapshot carries (`pnpm run load:english-meanings`):
+ * the same statements, each within `MAX_STATEMENT_BYTES`, the same
+ * `ON CONFLICT … DO NOTHING` tail, and the same refusal of a copied row
+ * credited to another word's page. On the same copied rows its output is
+ * `insertStatements`' byte for byte.
+ */
+export function rowInsertStatements(rows: readonly MeaningRow[]): string[] {
+  const tuples = rows.map((row) => {
+    if (row.origin === "copied" && row.source_url !== pageUrlOf(row.headword)) {
+      throw new Error(`a copied meaning of "${row.headword}" is credited to another page: ${row.source_url}`);
+    }
+    return {
+      key: { headword: row.headword, definitionSha256: row.definition_sha256 },
+      tuple: MEANING_COLUMNS.map((column) => literal(row[column] ?? null)).join(", "),
+    };
+  });
+  return boundedStatements(tuples, KEEP_HELD_TAIL);
 }
 
 /** `insertStatements` as the text of one SQL file: one statement, byte for byte as before, while the rows fit one. */

@@ -24,6 +24,7 @@
     "correct:records": "tsx src/import/correctRecordsCli.ts",
     "load:page-entries": "tsx src/import/loadPageEntriesCli.ts",
     "load:recovered-definitions": "tsx src/import/loadRecoveredDefinitionsCli.ts",
+    "load:english-meanings": "tsx src/englishMeaning/loadEnglishMeaningsCli.ts",
     "load:names": "tsx src/names/loadNamesCli.ts",
     "names:fetch": "tsx src/names/fetchNamesCli.ts",
     "load:wikidata-words": "tsx src/wikidataWords/loadWikidataWordsCli.ts",
