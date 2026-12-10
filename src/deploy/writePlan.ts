@@ -16,6 +16,9 @@ import { planSourceText } from "../import/normalizeSourceText.js";
 import { CURATED_CORRECTIONS, type CuratedCorrection } from "../italian/curatedCorrections.js";
 import { HAND_KEPT_READINGS, type HandKeptReading } from "../italian/handKeptReadings.js";
 import { readLanguageHeadings } from "../italian/sectionLanguage.js";
+import { heldMeaningRows, meaningListing, meaningPlanCounts, meaningTableState, mismatchesAfterWrite, planEnglishMeanings, rewrittenRows } from "../englishMeaning/loadEnglishMeanings.js";
+import { readMeaningSnapshot } from "../englishMeaning/meaningSnapshot.js";
+import type { MeaningRow } from "../englishMeaning/meaningStore.js";
 import { planNames, unwrittenNames } from "../names/loadNames.js";
 import type { NameItem } from "../names/nameItem.js";
 import { readNameSnapshot } from "../names/nameSnapshot.js";
@@ -52,13 +55,13 @@ export interface WritePlan {
   readonly taken?: TakenCounts;
   /** The words the file writes, read off the plan (touchedWords.ts): what a Preview's dictionary slice holds (#447). */
   readonly touched: TouchedWords;
-  /** What the file writes, one line per row, for the pull request plan check to print; absent for a command that lists none. */
+  /** What the file writes, one line per row, or a summary when the rows are too many to list, for the pull request plan check to print; absent for a command that lists none. */
   readonly listing?: readonly string[];
 }
 
 /** A change and the files it reads: `update:auto`, `hide:records`, `normalize:source-text`, `load:page-entries` and `load:recovered-definitions` read an archive and a dump, the others none. */
 export type ReadyChange =
-  | { readonly change: Extract<DeclaredChange, { command: "update:upgrade" | "correct:records" | "load:names" | "load:wikidata-words" }> }
+  | { readonly change: Extract<DeclaredChange, { command: "update:upgrade" | "correct:records" | "load:names" | "load:wikidata-words" | "load:english-meanings" }> }
   | { readonly change: Extract<DeclaredChange, { command: "update:auto" | "hide:records" | "normalize:source-text" | "load:page-entries" | "load:recovered-definitions" }>; readonly files: FetchedFiles };
 
 /**
@@ -74,6 +77,8 @@ export interface PlanSources extends SourceCatalogs {
   readonly names?: readonly NameItem[];
   /** The words `load:wikidata-words` writes; the committed snapshot (`wikidata-words/wikidata-words.jsonl`) unless given. */
   readonly wikidataWords?: readonly WikidataWord[];
+  /** The rows `load:english-meanings` writes; the committed snapshot (`english-meanings/english-meanings.jsonl`) unless given. */
+  readonly englishMeanings?: readonly MeaningRow[];
 }
 
 /** The dump the master's archive was built from, opened at `path` and held to its size and SHA-1. */
@@ -91,6 +96,7 @@ export function readyChange(change: DeclaredChange, files: FetchedFiles | null):
     case "correct:records":
     case "load:names":
     case "load:wikidata-words":
+    case "load:english-meanings":
       if (files !== null) throw new Error(`${change.command} reads no archive`);
       return { change };
     case "update:auto":
@@ -110,7 +116,7 @@ export function readyChange(change: DeclaredChange, files: FetchedFiles | null):
  * committed.
  */
 export async function planWrite(ready: ReadyChange, reader: MasterReader, appliedAt: string, sources: PlanSources = {}): Promise<WritePlan> {
-  const { catalog = ARCHIVE_FACTS, dumps = KNOWN_DUMPS, corrections = CURATED_CORRECTIONS, handKeptReadings = HAND_KEPT_READINGS, names, wikidataWords } = sources;
+  const { catalog = ARCHIVE_FACTS, dumps = KNOWN_DUMPS, corrections = CURATED_CORRECTIONS, handKeptReadings = HAND_KEPT_READINGS, names, wikidataWords, englishMeanings } = sources;
   if (!("files" in ready)) {
     const { change } = ready;
     switch (change.command) {
@@ -150,6 +156,22 @@ export async function planWrite(ready: ReadyChange, reader: MasterReader, applie
           sql: plan.sql,
           readBack: (after) => unwrittenWikidataWords(after, plan).map((word) => `Wikidata word ${word} does not read back as planned`),
           touched: wordsOfWikidataWords(plan),
+        };
+      }
+      case "load:english-meanings": {
+        const snapshot = englishMeanings ?? (await readMeaningSnapshot());
+        const rewritten = rewrittenRows(snapshot);
+        if (rewritten.length > 0) {
+          throw new DataRefused([`${rewritten.length} English meaning row(s) hold a NUL or BEGIN TRANSACTION, which the D1 file writer would rewrite: ${rewritten.slice(0, 20).map((row) => `${row.headword} (${row.definition_sha256})`).join(", ")}`]);
+        }
+        const held = heldMeaningRows(reader);
+        const plan = planEnglishMeanings(held, snapshot);
+        return {
+          run: planOnlyRun(change.command, meaningPlanCounts(plan), reader),
+          sql: plan.sql,
+          readBack: (after) => mismatchesAfterWrite(heldMeaningRows(after), snapshot, plan.heldDifferent).map((key) => `English meaning ${key} does not read back as the snapshot`),
+          touched: NO_WORDS,
+          listing: meaningListing(snapshot, plan, meaningTableState(reader, await readFile(SCHEMA, "utf8")), held.size),
         };
       }
     }

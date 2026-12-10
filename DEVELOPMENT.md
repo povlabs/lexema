@@ -529,8 +529,10 @@ by headword then definition hash. Its credit is
 [`english-meanings/ATTRIBUTION.md`](english-meanings/ATTRIBUTION.md).
 `load:english-meanings` writes it into the local D1 in `SEED_STATE` (default
 `.data/seed-state`) only; with `SEED_REMOTE` set it refuses before reading or
-writing anything. It is not a declared command, and no change declaration
-names it.
+writing anything. The command itself writes only a local D1. Production gets
+the snapshot from the dictionary deploy, which plans a `load:english-meanings`
+declaration (`dictionary-changes/`) with the same planner
+(`planEnglishMeanings`) after its upgrade step.
 
 ```sh
 pnpm run load:english-meanings --plan-only
