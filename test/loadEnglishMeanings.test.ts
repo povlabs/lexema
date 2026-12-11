@@ -27,7 +27,7 @@ import { seedSql } from "../src/import/seedSql.js";
 import { LocalSeedTarget, webWrangler, type Wrangler } from "../src/import/seedTarget.js";
 import { dictionaryFile } from "../src/lookup/localDictionary.js";
 import { MAX_STATEMENT_BYTES } from "../src/update/apply.js";
-import { DECLARED_COMMANDS } from "../src/update/declaration.js";
+import { DECLARED_COMMANDS, parseDeclaration } from "../src/update/declaration.js";
 import { localD1, type LocalD1 } from "./localD1.js";
 
 const RELEASE = "it-loadmeanings-test";
@@ -225,14 +225,34 @@ test("T-L5 with SEED_REMOTE set, load:english-meanings refuses before reading or
   }
 });
 
-test("T-L6 load:english-meanings is not a declared command and no change declaration names it", async () => {
-  assert.ok(!(DECLARED_COMMANDS as readonly string[]).includes("load:english-meanings"));
+test("T-L6 load:english-meanings is a declared command with no inputs, exactly one change declaration names it with written.english_meaning 57259, and the CLI still refuses SEED_REMOTE", async () => {
+  assert.ok((DECLARED_COMMANDS as readonly string[]).includes("load:english-meanings"));
+  const expected = { records: { added: 0, changed: 0, removed: 0 }, written: { english_meaning: 57259 }, deleted: {} };
+  const parsed = parseDeclaration("dictionary-changes/x.json", JSON.stringify({ command: "load:english-meanings", inputs: {}, expected }));
+  assert.equal(parsed.command, "load:english-meanings");
+  assert.deepEqual(parsed.inputs, {});
+  assert.throws(
+    () => parseDeclaration("dictionary-changes/x.json", JSON.stringify({ command: "load:english-meanings", inputs: { archive: "it-0c432803" }, expected })),
+    /inputs of load:english-meanings/,
+  );
+  const naming: { name: string; command: string; expected: unknown }[] = [];
   for (const name of (await readdir("dictionary-changes")).filter((entry) => entry.endsWith(".json"))) {
-    const declaration = JSON.parse(await readFile(join("dictionary-changes", name), "utf8")) as { command?: unknown };
-    assert.notEqual(declaration.command, "load:english-meanings", name);
+    const text = await readFile(join("dictionary-changes", name), "utf8");
+    const { command } = JSON.parse(text) as { command?: unknown };
+    if (command === "load:english-meanings") naming.push({ name, command, expected: parseDeclaration(`dictionary-changes/${name}`, text).expected.toJSON() });
   }
+  assert.equal(naming.length, 1, JSON.stringify(naming.map(({ name }) => name)));
+  assert.deepEqual(naming[0]?.expected, expected);
   const scripts = (JSON.parse(await readFile("package.json", "utf8")) as { scripts: Record<string, string> }).scripts;
   assert.equal(scripts["load:english-meanings"], "tsx src/englishMeaning/loadEnglishMeaningsCli.ts");
+  const calls: string[][] = [];
+  const wrangler: Wrangler = (wranglerArgs) => {
+    calls.push([...wranglerArgs]);
+    return "";
+  };
+  const environment: Environment = { env: { SEED_REMOTE: "lexema-dictionary" }, wrangler, now: () => NOW, log: () => {} };
+  await assert.rejects(main([], environment), /load:english-meanings writes only a local D1; unset SEED_REMOTE/);
+  assert.equal(calls.length, 0, "no wrangler call");
 });
 
 test("T-L7 a held row that differs from the snapshot is kept and named, and the other rows are written", async () => {

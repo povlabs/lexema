@@ -7,8 +7,10 @@
 // It writes only the local D1 under `SEED_STATE` (default
 // `.data/seed-state`): with `SEED_REMOTE` set it refuses before it reads or
 // writes anything, as `meanings:ingest`, `meanings:copy` and `meanings:batch`
-// do. It is not a declared command (src/update/declaration.ts) and no
-// change declaration names it: a production write is a separate decision.
+// do. The command itself writes only a local D1. Production gets the
+// snapshot from the dictionary deploy, which plans a `load:english-meanings`
+// declaration (src/update/declaration.ts) with the same planner
+// (`planEnglishMeanings`) after its upgrade step.
 // The rows the D1 does not hold yet go into one SQL file under `--out`
 // (default `.data/english-meanings`), as INSERTs each within D1's statement
 // limit (`rowInsertStatements`), run by one `wrangler d1 execute --file`:

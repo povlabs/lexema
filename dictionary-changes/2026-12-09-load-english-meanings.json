@@ -1,0 +1,9 @@
+{
+  "command": "load:english-meanings",
+  "inputs": {},
+  "expected": {
+    "records": { "added": 0, "changed": 0, "removed": 0 },
+    "written": { "english_meaning": 57259 },
+    "deleted": {}
+  }
+}

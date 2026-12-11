@@ -323,7 +323,15 @@ test("only src/englishMeaning/ reaches the model, and no Worker or web/ code imp
     const inJob = file.startsWith(join("src", "englishMeaning"));
     if (!inJob) {
       assert.ok(!text.includes("@anthropic-ai/sdk"), `${file} imports the Anthropic SDK`);
-      assert.ok(!/englishMeaning\//.test(text), `${file} imports the English meaning job`);
+      // The dictionary deploy's plan of the declared `load:english-meanings` (#933 step 2) reads the committed snapshot and its planner;
+      // it is the one file outside the job that may import those three modules, and no other module of the job.
+      if (file === join("src", "deploy", "writePlan.ts")) {
+        for (const [, module] of text.matchAll(/englishMeaning\/([\w-]+)/g)) {
+          assert.ok(["loadEnglishMeanings", "meaningSnapshot", "meaningStore"].includes(module as string), `${file} imports the English meaning job's ${module}`);
+        }
+      } else {
+        assert.ok(!/englishMeaning\//.test(text), `${file} imports the English meaning job`);
+      }
     }
     assert.ok(!text.includes("api.anthropic.com"), `${file} calls the API by hand`);
   }

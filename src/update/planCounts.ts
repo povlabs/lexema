@@ -1,14 +1,14 @@
-// What a plan of one of the nine dictionary write commands would do, counted
+// What a plan of one of the ten dictionary write commands would do, counted
 // (#455): `update:upgrade`, `update:auto`, `hide:records`,
 // `normalize:source-text`, `correct:records`, `load:page-entries`,
-// `load:recovered-definitions`, `load:names` and `load:wikidata-words` each build one SQL file, and a
+// `load:recovered-definitions`, `load:names`, `load:wikidata-words` and `load:english-meanings` each build one SQL file, and a
 // plan-only run returns these counts without running it. A change declaration states the counts a
 // change expects (src/update/declaration.ts); the deploy compares the two and
 // stops on any difference or on a hard limit (#446).
 
 import { select, type MasterReader } from "./master.js";
 
-/** Every table the nine commands write a row of or delete one from. */
+/** Every table the ten commands write a row of or delete one from. */
 export const COUNTED_TABLES = [
   "source_release",
   "feed_release",
@@ -47,6 +47,7 @@ export const COUNTED_TABLES = [
   "entry_label",
   "entry_example",
   "entry_fact",
+  "english_meaning",
 ] as const;
 
 export type CountedTable = (typeof COUNTED_TABLES)[number];

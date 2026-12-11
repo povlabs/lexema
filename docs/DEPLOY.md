@@ -347,9 +347,9 @@ The prepare step builds it in this order, and logs a line starting
    `planWrite` against `lexema-dictionary`, through single `SELECT`s only, and
    takes the words each plan touches. `update:auto`, `hide:records`,
    `correct:records`, `load:page-entries`, `load:recovered-definitions`,
-   `load:names` and `load:wikidata-words` name them; `update:upgrade` touches
-   none, and `normalize:source-text` rewrites the whole dictionary, so a branch
-   with only those gets no slice. It builds the slice in a local SQLite
+   `load:names` and `load:wikidata-words` name them; `update:upgrade` and
+   `load:english-meanings` touch none, and `normalize:source-text` rewrites the
+   whole dictionary, so a branch with only those gets no slice. It builds the slice in a local SQLite
    database: the schema, the shared rows a lookup of those words reads, then
    each plan's SQL, with foreign keys on as on D1. A plan it cannot read, or
    SQL that does not run on the slice, gives no slice. When the branch

@@ -233,7 +233,7 @@ export interface PlanOnlyAnswer {
   readonly rebuilds: readonly Rebuild[];
   /** What `update:auto`'s selection took, per take reason; absent for every other command. */
   readonly taken?: TakenCounts;
-  /** What the plan writes, one line per row, when its command lists it (`WritePlan.listing`). */
+  /** What the plan writes, one line per row, or a summary when the rows are too many to list, when its command lists it (`WritePlan.listing`). */
   readonly listing?: readonly string[];
 }
 
