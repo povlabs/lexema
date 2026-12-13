@@ -1,6 +1,6 @@
 # The tap endpoint: `POST /v1/tap`
 
-The interface lisvo and the planned browser extension use to show the one sense a tapped word has in its sentence. Lexema side of the shared ADR-001 (*lisvo ↔ Lexema tap interface*, Huey via Chief, 2026-11-29), ruled in [ADR 0036](../.decisions/0036-tap-ranks-senses-for-one-sentence.md). This is the agreed spec; the endpoint is not built yet. Phase 1 is ticket `lexema-tap-p1`.
+The interface lisvo and the planned browser extension use to show the one sense a tapped word has in its sentence. Lexema side of the shared ADR-001 (*lisvo ↔ Lexema tap interface*, Huey via Chief, 2026-11-29), ruled in [ADR 0036](../.decisions/0036-tap-ranks-senses-for-one-sentence.md). This is the agreed spec. Phase 1 (it→it) is built (ticket `lexema-tap-p1`); where what shipped differs from the spec it says so below, under *As built*.
 
 `/v1/lookup`, `/v1/lookup/batch` and every other endpoint are unchanged: every valid candidate, in source order, nothing ranked. Only `/v1/tap` ranks.
 
@@ -65,7 +65,7 @@ Each step replaces the one before it only when it beats it on the test set.
 
 **Test set.** About 200 sentences from lisvo's 18 Library stories and its course pieces (lisvo logs no tapped sentences). Each has a tapped word labelled with its sense, by GLM 5.3 offline with the bakkal tags in the prompt, then spot-checked. It is stored with the bench so every ranker version is scored on the same set.
 
-**Open, not measured:** bakkal's tagging time, cold start (loading and parsing 3.3 MB in the Worker) and memory. Phase 1 measures them against the p95 budget before the endpoint goes live.
+**Measured in phase 1** (`reports/2026-12-13-tap-latency.md`): bakkal's tagging time, cold start (loading and parsing 3.3 MB) and memory, and the end-to-end time on a Branch Preview against the budget.
 
 ## Latency
 
@@ -78,3 +78,15 @@ Each step replaces the one before it only when it beats it on the test set.
 1. **Phase 1, it→it.** `POST /v1/tap`, spans resolved on the server, R0 `r0-1`, bands and alternates, timing, the test set and the Preview bench. Today every lisvo Library story, course and quiz tap is live (lisvo ADR 0013's prepared taps are not live yet: the only prepared file has `reviewed: false`), so phase 1 is tuned on those texts.
 2. **Phase 2, it→en.** Once #933's meanings exist (made by pipeline agents, ADR 0037) and the API serves them. R1 ships here.
 3. **Phase 3, English source (en→en).** In scope under ADR-001 and #394. The extension uses the same call. It needs an English dictionary from a free download (Wiktionary/Kaikki or WordNet), its licence, a release line beside `it-*`, and an English bakkal model trained the same way. Each of these gets its own record before this phase ships.
+
+## As built (phase 1)
+
+What `r0-1` answers differs from the shape above in these details:
+
+- `pick.form_of.grammar` is an array of grammar places, as `/v1/lookup`'s `match.grammar`, not one object.
+- `alternates` carry no `confidence` or `band`; only the pick does.
+- A word the dictionary does not hold answers 404 with `pick: null` and the span it read.
+- A candidate with no definition gives `sense_id` `<entry_id>#none` and `definition_sha256: null`.
+- `definition_sha256` hashes the served definition text; ADR 0035's meanings hash the glosses joined with `; `, which phase 2 reconciles.
+- `unsupported_mode` (400) answers every mode but it→it.
+- The bands' thresholds (0.5, 0.2) and the downweighted labels are provisional; with `r0-1`'s scores a margin is 0.1 or 0.55, so `mid` cannot occur yet.
