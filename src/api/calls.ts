@@ -1,5 +1,6 @@
 // What one API request counts, in calls (Huey, #183 and #161): every endpoint
-// counts 1 call, and `lookup/batch` counts 1 call per word it is sent. A key's
+// counts 1 call, and `lookup/batch` counts 1 call per word it is sent;
+// `tap` (ADR 0036) counts 1 call. A key's
 // daily usage is the sum of these, recorded per key per day
 // (src/api/usage.ts). No handler states its own count: every count is read here.
 
@@ -16,6 +17,7 @@ export const CALL_BASIS = {
   nearby: "request",
   random: "request",
   "lookup/batch": "word",
+  tap: "request",
 } as const satisfies Record<string, CallBasis>;
 
 /** Every endpoint of the API, as its path under `/v1/` names it. */

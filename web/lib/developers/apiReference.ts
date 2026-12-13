@@ -25,7 +25,7 @@ export const apiBaseOf = (origins: SiteOrigins): string => `${origins.api}${API_
 export const EXAMPLE_KEY = "lx_…";
 
 /** What a parameter's value is, as the docs name it. */
-export type ParameterType = "string" | "integer" | "string[]";
+export type ParameterType = "string" | "integer" | "boolean" | "string[]";
 
 /** A parameter whose values are a closed list, each listed in full on the Grammar values page. */
 export type ValueList = "pos" | "match" | "fields";
@@ -869,6 +869,115 @@ export const ENDPOINT_REFERENCE: Readonly<Record<Endpoint, EndpointReference>> =
       },
     }],
   },
+  tap: {
+    method: "POST",
+    title: "Pick a word's sense in its sentence",
+    tagline: "One tapped word, one sense",
+    summary: "The one sense a tapped word has in its sentence, for Italian read in Italian (it→it): Lexema finds the span the word answers (the word, or the multi-word headword it sits in), tags the sentence's parts of speech, and orders that span's senses with ranker `r0-1`. `pick` is the first, with a `confidence` from 0 to 1 (uncalibrated) and a `band` (`single`, `high`, `mid` or `low`); with `mid` or `low`, `alternates` holds up to 3 more, ranked. `span.start` and `span.end` are UTF-16 offsets. The same request, release and `ranker` always get the same answer. The only endpoint that ranks (ADR 0036); every other endpoint returns every candidate unranked.",
+    parameters: [
+      { name: "sentence", type: "string", required: true, description: "In the JSON body: the whole sentence, as the reader saw it, up to 1000 UTF-16 code units." },
+      { name: "offset", type: "integer", required: true, description: "In the JSON body: where the tapped word starts in `sentence`, in UTF-16 code units." },
+      { name: "word", type: "string", required: false, description: "In the JSON body: the tapped word, checked against the word at `offset`; a mismatch is a 400." },
+      { name: "source", type: "string", required: true, description: "In the JSON body: `it`. `en` answers 400 `unsupported_mode` until it is built." },
+      { name: "gloss", type: "string", required: true, description: "In the JSON body: `it`. `en` answers 400 `unsupported_mode` until it is built." },
+      { name: "all", type: "boolean", required: false, description: "In the JSON body: `true` also returns every candidate of the span, as `/lookup` returns them, under `lookup`." },
+    ],
+    answers: [
+      { status: "200", description: "`pick` is the sense, `alternates` the others worth showing." },
+      { status: "404", description: "Lexema does not have the word: `pick` is null." },
+    ],
+    examples: [{
+      path: "tap",
+      body: { sentence: "Lui sale le scale.", offset: 4, source: "it", gloss: "it" },
+      status: 200,
+      response: {
+        "release_id": "it-0c432803",
+        "ranker": "r0-1",
+        "span": {
+          "text": "sale",
+          "start": 4,
+          "end": 8,
+          "headword": null
+        },
+        "pick": {
+          "entry_id": "it-0c432803:327",
+          "lemma": "salire",
+          "pos": "verb",
+          "form_of": {
+            "via": "form_of",
+            "grammar": [
+              {
+                "mood": "indicativo",
+                "tense": "presente",
+                "person": "lui, lei"
+              }
+            ]
+          },
+          "sense_id": "it-0c432803:327#0",
+          "definition_sha256": "7f9ecf2405a98b38838aa84508d6e1b603fb5aa49891374fe535500754064cce",
+          "definition": "fare un movimento verso l'alto",
+          "labels": [],
+          "gloss": {
+            "lang": "it",
+            "text": "fare un movimento verso l'alto",
+            "origin": "source"
+          },
+          "confidence": 0.1,
+          "band": "low"
+        },
+        "alternates": [
+          {
+            "entry_id": "it-0c432803:327",
+            "lemma": "salire",
+            "pos": "verb",
+            "form_of": {
+              "via": "form_of",
+              "grammar": [
+                {
+                  "mood": "indicativo",
+                  "tense": "presente",
+                  "person": "lui, lei"
+                }
+              ]
+            },
+            "sense_id": "it-0c432803:327#1",
+            "definition_sha256": "621fa5278eee80b10877b77b83a60c441b974086f261cf339b0fb8e1eb4d99d0",
+            "definition": "arrampicarsi, seguito da su",
+            "labels": [],
+            "gloss": {
+              "lang": "it",
+              "text": "arrampicarsi, seguito da su",
+              "origin": "source"
+            }
+          },
+          {
+            "entry_id": "it-0c432803:327",
+            "lemma": "salire",
+            "pos": "verb",
+            "form_of": {
+              "via": "form_of",
+              "grammar": [
+                {
+                  "mood": "indicativo",
+                  "tense": "presente",
+                  "person": "lui, lei"
+                }
+              ]
+            },
+            "sense_id": "it-0c432803:327#2",
+            "definition_sha256": "d325a22ba24e08d2786e7dc3ae4f109cfa4d2568c66bef74f4ca7a7960978ead",
+            "definition": "andare sopra qualcosa, montare, seguito da su o seguito da a",
+            "labels": [],
+            "gloss": {
+              "lang": "it",
+              "text": "andare sopra qualcosa, montare, seguito da su o seguito da a",
+              "origin": "source"
+            }
+          }
+        ]
+      },
+    }],
+  },
 };
 
 /** The endpoints in the order the page lists them: the order of the call map. */
@@ -933,8 +1042,9 @@ export const ERRORS: readonly ErrorReference[] = [
   {
     status: 400,
     code: "invalid_body",
-    when: "The batch body is not `{\"q\": [...]}` with at least 1 non-empty word and no more words than the key's calls a minute.",
+    when: "The batch body is not `{\"q\": [...]}` with at least 1 non-empty word and no more words than the key's calls a minute, or a tap's body is not one `/tap` reads.",
   },
+  { status: 400, code: "unsupported_mode", when: "A tap asks for a `source` and `gloss` mode that is not built yet: only `it` to `it` is." },
   { status: 401, code: "missing_key", when: "No `X-API-Key` header." },
   { status: 401, code: "invalid_key", when: "The key is not one Lexema issued." },
   { status: 401, code: "revoked_key", when: "The key has been revoked." },

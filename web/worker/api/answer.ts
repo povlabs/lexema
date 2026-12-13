@@ -24,10 +24,19 @@ export interface ApiContext {
   metering: Metering;
 }
 
+/**
+ * Where an answer's time went, in milliseconds by step, sent as its
+ * `server-timing` header (`/v1/tap`, docs/TAP.md "Latency"). In a Worker the
+ * clock advances only on I/O, so a step that only computes reads about 0.
+ */
+export type Timing = Readonly<Record<string, number>>;
+
 /** What an endpoint answers once a request is read and its calls admitted: found (200) or not (404), the work done either way. */
 export interface Answer {
   status: 200 | 404;
   body: unknown;
+  /** Only an endpoint that times its steps sets it; the handler then sends `server-timing`. */
+  timing?: Timing;
 }
 
 /** The error body every refusal carries. */

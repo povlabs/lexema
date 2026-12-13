@@ -3,7 +3,10 @@
 // and the charge are the handler's (./handler.ts), and every cost is
 // src/api/calls.ts's.
 //
-// None of them ranks or places anew. `/lookup`, `/lemmatize` and `/inflect`
+// None of them ranks or places anew, but `/tap`, the one ruled exception
+// (ADR 0036): it orders one tapped span's senses for its sentence
+// (./tapAnswer.ts, ranker R0 in src/tap/r0.ts) and keeps every candidate in
+// reach through `alternates` and `all`. `/lookup`, `/lemmatize` and `/inflect`
 // read `lookup()` and its candidates (./lookupAnswer.ts), a declared lemma's
 // readings among them (#818); `/lookup/batch` reads
 // the same candidates light, for all its words at once (`lookupBatch`, #335);
@@ -48,6 +51,9 @@ import {
   type TranslationPagesReader,
   type UnplacedTranslationJson,
 } from "./lookupAnswer.ts";
+import { log } from "@lexema/log/requestLog.ts";
+import { answerTap } from "./tapAnswer.ts";
+import { readTap } from "./tapRequest.ts";
 import { fits, readBatchSections, readGrammarNarrowing, readLookupFilters, readPartOfSpeech } from "./lookupFilters.ts";
 
 /** What a query parameter the lookup refuses is told: the parameter, and why. */
@@ -334,6 +340,29 @@ const batchRoute: Route = async (request, url, { batchWords: most }) => {
   });
 };
 
+/**
+ * `POST /tap`: the one sense a tapped word has in its sentence (ADR 0036,
+ * docs/TAP.md), 1 call. A body it cannot read, or a mode not built yet, is a
+ * 400 and costs nothing; a word Lexema does not have is a 404. Each answer
+ * logs one line with its band, sizes and timings, never the sentence, the
+ * word or the offset.
+ */
+const tapRoute: Route = async (request) => {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return refused("invalid_body", 'The body is not JSON. Send {"sentence": "...", "offset": 0, "source": "it", "gloss": "it"}.');
+  }
+  const tap = readTap(body);
+  if (!tap.ok) return refused(tap.code, tap.message);
+  return read({ endpoint: "tap" }, async ({ db, releaseId }) => {
+    const { answer, trace } = await answerTap(tap.request, { db, releaseId });
+    log.info("tap", { ...trace });
+    return answer;
+  });
+};
+
 /** Every endpoint, the one method it answers, and how it reads a request: one closed map, so none goes unrouted. */
 export const ROUTES: Readonly<Record<Endpoint, { method: "GET" | "POST"; read: Route }>> = {
   lookup: { method: "GET", read: lookupRoute },
@@ -344,4 +373,5 @@ export const ROUTES: Readonly<Record<Endpoint, { method: "GET" | "POST"; read: R
   nearby: { method: "GET", read: nearbyRoute },
   random: { method: "GET", read: randomRoute },
   "lookup/batch": { method: "POST", read: batchRoute },
+  tap: { method: "POST", read: tapRoute },
 };

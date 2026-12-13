@@ -44,6 +44,8 @@ export default defineConfig({
       "@lexema/billing": fileURLToPath(new URL("../src/billing", import.meta.url)),
       "@lexema/email": fileURLToPath(new URL("../src/email", import.meta.url)),
       "@lexema/log": fileURLToPath(new URL("../src/log", import.meta.url)),
+      "@lexema/tap": fileURLToPath(new URL("../src/tap", import.meta.url)),
+      "@lexema/tagger": fileURLToPath(new URL("../src/tagger", import.meta.url)),
     },
   },
 });
