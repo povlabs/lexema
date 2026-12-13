@@ -416,7 +416,7 @@ test("Only some shows the checklist; with nothing ticked, the reason sits right 
   // Board 28c's checklist: Base UI's checkboxes, the 8 endpoints in order, none ticked.
   assert.deepEqual(
     controls(none, "checkbox"),
-    ["lookup", "lemmatize", "exists", "inflect", "suggest", "nearby", "random", "lookup/batch"].map((endpoint) => [endpoint, false]),
+    ["lookup", "lemmatize", "exists", "inflect", "suggest", "nearby", "random", "lookup/batch", "tap"].map((endpoint) => [endpoint, false]),
   );
   assert.ok(none.includes(`lookup/batch</label></div>${PROBLEM("create-key-endpoints-problem", "Tick at least one endpoint.")}`), none);
   assert.match(none, /role="radiogroup"[^>]*aria-describedby="create-key-endpoints-problem"/);
