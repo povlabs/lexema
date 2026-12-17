@@ -484,6 +484,94 @@ All three read the local D1 in `SEED_STATE` (default `.data/seed-state`); a
 remote D1 is refused. A dictionary seeded before the table needs
 `pnpm run update:upgrade` first, and a re-seed drops the stored meanings.
 
+#### Copy English from English Wiktionary
+
+Before any agent is asked, a sense with no source English may take a *copied*
+meaning from a pinned Kaikki extract of English Wiktionary's Italian entries
+([ADR 0038](./.decisions/0038-kaikki-enwiktionary-fills-english-meanings.md),
+[src/englishMeaning/enwiktionaryMeaning.ts](./src/englishMeaning/enwiktionaryMeaning.ts)).
+No model is called.
+
+```sh
+pnpm run meanings:copy plan --all --out .data/english-meanings
+pnpm run meanings:copy write andare sale
+```
+
+Rule `enwiktionary-meaning/v2` matches a word-and-POS group by exact spelling
+and part of speech and copies only tiers A (one sense each side) and B2 (equal
+counts, each pair corroborated by a shared word of four or more letters, and no crossed pairing sharing more words); every
+other sense is left to the agent with the extract's cleaned glosses as
+candidates, or with none when the extract has no real entry. `plan` prints the
+counts per tier and, with `--out`, keeps each sense's plan as
+`copy-plan.jsonl`; `write` also stores each copy in `english_meaning` with
+origin `copied`, the rule version, the extract's SHA-256 and the en.wiktionary
+page URL with its `#Italian` anchor, and no model, prompt or batch. The extract is read only from its
+archive in `povlabs/lexema-data`, `source/enwiktionary-it-f112deb9.jsonl.gz`,
+fetched into `.data/source/` on first use and held to `ENWIKTIONARY_EXTRACT`
+([enwiktionaryExtract.ts](./src/englishMeaning/enwiktionaryExtract.ts)), never
+from kaikki.org; `--extract` names another copy, held to the same pin. `--all`
+reads the whole extract, about 3 GB of memory.
+
+#### Ingest the agent's answers
+
+The senses the copy plan leaves to the agent are answered by a runner on a
+free subscription, outside the repo (T3 `opencode` threads, kept as
+ticket-folder scripts); `meanings:ingest` only stores its answers. No model is
+called.
+
+```sh
+pnpm run meanings:ingest plan --answers answers.jsonl --plan .data/english-meanings/copy-plan.jsonl
+pnpm run meanings:ingest write --answers answers.jsonl --plan .data/english-meanings/copy-plan.jsonl
+```
+
+The answers file is JSON Lines, one object per sense key: `headword`,
+`definitionSha256`, `origin` (`picked` or `written`), `english`, `model`,
+`promptVersion`, `generatedAt` (ISO-8601 UTC) and `runId`, the runner's
+thread id, which the row keeps as its `batch_id`. Both commands validate
+every row against the plan and the local dictionary and print the counts and
+each refused row: a row is refused unless it is shaped, its text can be
+written unchanged (a lone surrogate or a NUL is refused with its line), its
+key is one the plan sent to the agent and still a sense on the local page, a
+pick names one of the page's unplaced English translations or one of the
+plan's extract candidates, its prompt version is the current one and its
+time is not in the future; a key already held is skipped, never
+overwritten, and the first valid answer of a key is the one row. `write`
+then stores the valid rows in `english_meaning` in one transaction, keeping
+the SQL under `.data/english-meanings` (`--out` names another directory),
+each run a file it alone created, and its success line counts the rows the
+write itself inserted. Both read and write only the local D1 in
+`SEED_STATE` (default `.data/seed-state`); a remote D1 is refused, and a
+dictionary seeded before the table needs `pnpm run update:upgrade` first.
+
+#### Load the committed meanings
+
+The filled meanings are committed as a snapshot,
+[`english-meanings/english-meanings.jsonl`](english-meanings/english-meanings.jsonl):
+one `english_meaning` row per line, its 11 columns in schema order, ordered
+by headword then definition hash. Its credit is
+[`english-meanings/ATTRIBUTION.md`](english-meanings/ATTRIBUTION.md).
+`load:english-meanings` writes it into the local D1 in `SEED_STATE` (default
+`.data/seed-state`) only; with `SEED_REMOTE` set it refuses before reading or
+writing anything. The command itself writes only a local D1. Production gets
+the snapshot from the dictionary deploy, which plans a `load:english-meanings`
+declaration (`dictionary-changes/`) with the same planner
+(`planEnglishMeanings`) after its upgrade step.
+
+```sh
+pnpm run load:english-meanings --plan-only
+pnpm run load:english-meanings
+```
+
+The rows the D1 does not hold yet go into one SQL file under
+`.data/english-meanings` (`--out` names another directory), as INSERTs each
+within D1's statement limit, run as one transaction. A key already held keeps
+its row; one that differs from the snapshot is kept and named. The rows are
+then read back and compared with the snapshot, column by column, so a second
+load writes nothing. `--plan-only` prints the counts as JSON and keeps the SQL
+file without writing to the database. A snapshot value holding a NUL or
+`BEGIN TRANSACTION` is refused, as is a dictionary whose table needs
+`pnpm run update:upgrade` first.
+
 ### Look at a pull request's Preview
 
 Each pull request's branch gets a Preview with all three sites, and one comment
@@ -688,6 +776,7 @@ src/
 web/                # the @lexema/web workspace: the Worker and the search page
 test/               # unit tests, plus the dataset-backed adapter test
 names/              # the committed Wikidata snapshot, `wikidata-names.jsonl` (docs/RUN_AN_IMPORT.md)
+english-meanings/   # the committed English meanings snapshot, `english-meanings.jsonl`, and its `ATTRIBUTION.md`; `pnpm run load:english-meanings`
 wikidata-words/     # the committed Wikidata word snapshot, `wikidata-words.jsonl`, and the words it is taken for, `words.txt` (docs/RUN_AN_IMPORT.md)
 fixtures/           # the checked forms and the local release metadata
 docs/               # how the importer, the lookup and the page work

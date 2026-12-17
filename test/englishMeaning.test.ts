@@ -11,10 +11,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import type Anthropic from "@anthropic-ai/sdk";
-import { Candidates, DefinitionText, needOf, PickedMeaning, readReply, WrittenMeaning } from "../src/englishMeaning/englishMeaning.js";
+import { Candidates, DefinitionText, needOf, PickedMeaning, readReply, WrittenMeaning, type MeaningSense } from "../src/englishMeaning/englishMeaning.js";
 import { planBatch, readResults } from "../src/englishMeaning/meaningBatch.js";
 import { readMeaningPages, type MeaningPage } from "../src/englishMeaning/meaningPages.js";
-import { MEANING_MODEL, PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
+import { MEANING_MODEL, meaningRequest, PROMPT_VERSION } from "../src/englishMeaning/meaningRequest.js";
 import { byKey, insertSql, rowsOfHeadwordsSql, type MeaningRow } from "../src/englishMeaning/meaningStore.js";
 import { seedSql } from "../src/import/seedSql.js";
 import { fromNodeSqlite } from "../src/lookup/database.js";
@@ -98,6 +98,55 @@ test("a form-of sense gets no meaning and sends nothing", async () => {
     ],
   );
   assert.equal(plan.requests.length, 0);
+});
+
+test("the request's prompt keeps a form-of's shape and glosses a given name, at a version bumped from v1", () => {
+  // A form-of sense the source tags never asks (the test above); one it leaves
+  // untagged still reaches the model, and the 2026-12-03 test batch lost those
+  // replies to the lemma ("to cook" for an imperative, a plural as singular) and
+  // given names to the bare name. The fix is prompt text, so the phrases of the
+  // rule and the version its wording bumped to are pinned here.
+  const sense: MeaningSense = {
+    headword: "cucina",
+    recordId: 1,
+    pos: "verb",
+    definitionIndex: 0,
+    definition: DefinitionText.of("seconda persona singolare dell'imperativo presente di cucinare"),
+    otherDefinitions: [],
+  };
+  const request = meaningRequest(sense, Candidates.of([]));
+  assert.ok(Array.isArray(request.system));
+  const [block] = request.system;
+  assert.equal(block.type, "text");
+  for (const phrase of [
+    "plurale di",
+    "imperativo",
+    "seconda o terza persona",
+    "variante di",
+    "variante grafica",
+    "variante, vedi",
+    "grafia alternativa",
+    "keeps the form's distinction where English can express it",
+    "where it cannot, give the natural English equivalent",
+    "lemma's meaning alone",
+    "different word that shares the headword",
+    "nome proprio di persona",
+    "male given name",
+    "female given name",
+    "do not give the name alone",
+  ]) {
+    assert.ok(block.text.includes(phrase), `SYSTEM lacks "${phrase}"`);
+  }
+  // The general verb rule must carry the form-of exception itself, and state it
+  // before the form-of paragraph's "cook!" example applies it: an exception
+  // that only turns up after the rule it contradicts reads as an afterthought.
+  const verbException = "unless the definition is a form of another word";
+  assert.ok(block.text.includes(verbException), `SYSTEM lacks "${verbException}"`);
+  assert.ok(
+    block.text.indexOf(verbException) < block.text.indexOf('"cook!"'),
+    'the verb rule states its form-of exception before the "cook!" example',
+  );
+  assert.equal(PROMPT_VERSION, "english-meaning/v3");
 });
 
 test("the candidates are the page's unplaced English, and a pick is one of them byte for byte", async () => {
@@ -245,9 +294,9 @@ test("a batch's results become stored meanings with their provenance, and a refu
   sqlite.exec("DELETE FROM english_meaning");
 });
 
-test("the table refuses an origin other than picked or written, and a key that is not a SHA-256", () => {
+test("the table refuses an origin other than picked, written or copied, and a key that is not a SHA-256", () => {
   const row = (origin: string, sha: string) =>
-    `INSERT INTO english_meaning VALUES ('sale', '${sha}', 'salt', '${origin}', 'm', 'p', '2026-11-16T00:00:00Z', 'b')`;
+    `INSERT INTO english_meaning (headword, definition_sha256, english, origin, model, prompt_version, generated_at, batch_id) VALUES ('sale', '${sha}', 'salt', '${origin}', 'm', 'p', '2026-11-16T00:00:00Z', 'b')`;
   const sha = "a".repeat(64);
   assert.throws(() => sqlite.exec(row("source", sha)));
   assert.throws(() => sqlite.exec(row("picked", "abc")));
@@ -274,7 +323,15 @@ test("only src/englishMeaning/ reaches the model, and no Worker or web/ code imp
     const inJob = file.startsWith(join("src", "englishMeaning"));
     if (!inJob) {
       assert.ok(!text.includes("@anthropic-ai/sdk"), `${file} imports the Anthropic SDK`);
-      assert.ok(!/englishMeaning\//.test(text), `${file} imports the English meaning job`);
+      // The dictionary deploy's plan of the declared `load:english-meanings` (#933 step 2) reads the committed snapshot and its planner;
+      // it is the one file outside the job that may import those three modules, and no other module of the job.
+      if (file === join("src", "deploy", "writePlan.ts")) {
+        for (const [, module] of text.matchAll(/englishMeaning\/([\w-]+)/g)) {
+          assert.ok(["loadEnglishMeanings", "meaningSnapshot", "meaningStore"].includes(module as string), `${file} imports the English meaning job's ${module}`);
+        }
+      } else {
+        assert.ok(!/englishMeaning\//.test(text), `${file} imports the English meaning job`);
+      }
     }
     assert.ok(!text.includes("api.anthropic.com"), `${file} calls the API by hand`);
   }

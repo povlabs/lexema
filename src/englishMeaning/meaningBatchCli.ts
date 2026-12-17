@@ -28,7 +28,7 @@ import { webWrangler, type Wrangler, LocalSeedTarget } from "../import/seedTarge
 import { fromNodeSqlite } from "../lookup/database.js";
 import { dictionaryFile, masterOf } from "../lookup/localDictionary.js";
 import { dictionaryTables } from "../lookup/served.js";
-import { upgradeFirst, upgradeNeededFor } from "../update/master.js";
+import { upgradeFirst, upgradeNeededForWrites } from "../update/master.js";
 import { ENGLISH_MEANING_TABLES } from "../update/masterUpgrade.js";
 import { masterReaderOf } from "../update/updateCli.js";
 import { planBatch, readResults, type BatchPlan, type Manifest, type ReadResults, type TokenUse } from "./meaningBatch.js";
@@ -50,6 +50,9 @@ export const MAX_REQUESTS = 500;
 
 /** How long `collect` waits between reads of a batch that has not ended. */
 const POLL_MS = 30_000;
+
+/** schema.sql, whose `english_meaning` definition the collect preflight compares the stored table with. */
+const SCHEMA = resolve("src/db/schema.sql");
 
 /**
  * Message Batches prices for `MEANING_MODEL`, dollars per million tokens: half
@@ -164,7 +167,9 @@ async function collect(environment: Environment, batchId: string, out: string): 
   const manifest = JSON.parse(await readFile(manifestFile(out, batchId), "utf8")) as Manifest & { releaseId: string };
   const state = stateOf(environment.env);
   const target = new LocalSeedTarget(environment.wrangler, state);
-  const needed = upgradeNeededFor(masterReaderOf(target), ENGLISH_MEANING_TABLES);
+  // The preflight also refuses a table whose stored definition is not
+  // schema.sql's, an old #936 layout the insert would fail on: `update:upgrade` rebuilds it (#937).
+  const needed = upgradeNeededForWrites(masterReaderOf(target), ENGLISH_MEANING_TABLES, await readFile(SCHEMA, "utf8"));
   if (needed.length > 0) return { out: upgradeFirst(target.dictionary, needed), status: 1 };
 
   const client = environment.client();

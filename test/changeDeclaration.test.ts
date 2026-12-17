@@ -69,7 +69,7 @@ test("a correct:records declaration takes no inputs and counts the correction ta
 test("a malformed declaration or an unknown command is refused with a message naming the file", () => {
   assert.match(refusal("{ command: "), /is not JSON/);
   assert.match(refusal("[]"), /JSON object/);
-  assert.match(refusal(declared({ command: "update:apply" })), /command must be one of update:upgrade, update:auto, hide:records, normalize:source-text, correct:records, load:page-entries, load:recovered-definitions, load:names, load:wikidata-words, got "update:apply"/);
+  assert.match(refusal(declared({ command: "update:apply" })), /command must be one of update:upgrade, update:auto, hide:records, normalize:source-text, correct:records, load:page-entries, load:recovered-definitions, load:names, load:wikidata-words, load:english-meanings, got "update:apply"/);
   assert.match(refusal(declared({})), /command must be one of/);
   assert.match(refusal(declared({ command: "update:auto", inputs: { feedRelease: "it-78385B62" } })), /inputs\.feedRelease must be a release id/);
   assert.match(refusal(declared({ command: "update:auto", inputs: {} })), /inputs\.feedRelease must be a release id/);

@@ -157,7 +157,7 @@ const json = (values: readonly unknown[]): string => literal(JSON.stringify(valu
  * D1 refuses a statement over 100 KB with SQLITE_TOOBIG, locally and remotely.
  * A record's stored line can be tens of kilobytes, so a count of rows is no bound.
  */
-const MAX_STATEMENT_BYTES = 64 * 1024;
+export const MAX_STATEMENT_BYTES = 64 * 1024;
 
 /** `tuples` of one table as INSERT statements of at most `MAX_STATEMENT_BYTES` each; a tuple bigger than that stands alone. */
 export function boundedInserts(table: TableName, tuples: readonly string[]): string[] {
@@ -184,7 +184,7 @@ export function boundedInserts(table: TableName, tuples: readonly string[]): str
  * `maxBytes`: for statements that name every value of a run and must stay
  * under D1's 100 KB statement limit. A value bigger than that stands alone.
  */
-function inRuns<Value>(
+export function inRuns<Value>(
   values: readonly Value[],
   maxBytes = 32 * 1024,
   sizeOf: (value: Value) => number = (value) => Buffer.byteLength(JSON.stringify(value)) + 1,

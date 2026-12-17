@@ -79,7 +79,7 @@ export const readsDataFiles = (change: DeclaredChange): change is DataReadingCha
  * its feed release; `hide:records`, `normalize:source-text`,
  * `load:page-entries` and `load:recovered-definitions` the master's archive,
  * each with the dump it was built from. `update:upgrade`, `correct:records`,
- * `load:names` and `load:wikidata-words` read none.
+ * `load:names`, `load:wikidata-words` and `load:english-meanings` read none.
  */
 export function filesFor(
   change: DeclaredChange,
@@ -91,6 +91,7 @@ export function filesFor(
     case "correct:records":
     case "load:names":
     case "load:wikidata-words":
+    case "load:english-meanings":
       return null;
     case "update:auto":
       return releaseFiles(change.inputs.feedRelease, catalog, dumps);

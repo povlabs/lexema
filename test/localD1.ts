@@ -45,8 +45,32 @@ export function localD1(dir: string, seeded: DatabaseSync): LocalD1 {
       }
       return "";
     };
+    // A `--json` answer to a file: one `{ results }` a statement in it, as the
+    // real Wrangler answers, each statement prepared so a RETURNING clause
+    // answers the rows it returned — the ingest's write counts its own INSERT
+    // this way (src/englishMeaning/meaningIngestCli.ts). Only the ingest asks
+    // a file for its answer, and its SQL is all hex blobs, so a `;` ends a
+    // statement, never a value.
+    const answer = (sql: string): string => {
+      db.exec("BEGIN");
+      try {
+        const results = sql
+          .split(";")
+          .map((statement) => statement.trim())
+          .filter((statement) => statement !== "")
+          .map((statement) => db.prepare(statement).all());
+        db.exec("COMMIT");
+        return JSON.stringify(results.map((rows) => ({ results: rows })));
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    };
     try {
-      if (own[0] === "--file") return transaction(readFileSync(own[1], "utf8"));
+      if (own[0] === "--file") {
+        const sql = readFileSync(own[1], "utf8");
+        return own.includes("--json") ? answer(sql) : transaction(sql);
+      }
       if (own.length === 1 && own[0].startsWith("--command=")) return transaction(own[0].slice("--command=".length));
       // A read is `--json` and the one argument `--command=<sql>`; a bare `--command` is the two-argument shape Wrangler misreads (#507, #513).
       if (own.length === 2 && own[0] === "--json" && own[1].startsWith("--command=")) {

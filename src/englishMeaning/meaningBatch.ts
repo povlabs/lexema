@@ -19,7 +19,7 @@ export type ManifestSense = {
   definition: string;
 } & (
   | { definitionIndex: number; definitionSha256: string; need: "source"; english: string[] }
-  | { definitionIndex: number; definitionSha256: string; need: "held"; english: string; origin: "picked" | "written" }
+  | { definitionIndex: number; definitionSha256: string; need: "held"; english: string; origin: "picked" | "written" | "copied" }
   | { definitionIndex: number; definitionSha256: string; need: "ask"; customId: string; candidates: Candidate[] }
   | { need: "form-of" }
 );

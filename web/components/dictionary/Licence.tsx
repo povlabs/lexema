@@ -27,6 +27,9 @@
 // Section 1's second paragraph releases the rule-built cardinals' definitions
 // (ADR 0034) under CC0 1.0, beside the CC BY-SA 4.0 line, on Huey's ruling of
 // 2026-10-19 (https://github.com/povlabs/lexema/issues/804#issuecomment-6256099853).
+// Section 4's second paragraph credits the English meanings copied from the
+// pinned English Wiktionary extract (ADR 0038, #933), as its rule 7 requires;
+// its wording is for Huey to approve on that pull request, as #877's was.
 
 import { ExternalLink } from "@/components/shared/ExternalLink";
 import { LEGAL_ITEMS, LEGAL_PARAGRAPH, LEGAL_UNBROKEN, LINK } from "@/components/shared/styles.ts";
@@ -158,13 +161,26 @@ export function Licence({ release }: { release: ServedRelease }) {
           id: "changed",
           title: "Modifiche",
           body: (
-            <p className={LEGAL_PARAGRAPH}>
-              Lexema ha adattato il materiale di origine: è ristrutturato e indicizzato per la ricerca, alcune
-              informazioni grammaticali sono aggiunte secondo regole, alcune formulazioni sono rese uniformi e singoli
-              errori sono corretti. Lexema scrive definizioni solo in due casi: secondo una regola fissa, per i numeri
-              scritti in lettere, e a mano, per i significati che il Wikizionario non ha o lascia vuoti, ciascuno
-              tratto da una versione citata del Wiktionary in inglese.
-            </p>
+            <>
+              <p className={LEGAL_PARAGRAPH}>
+                Lexema ha adattato il materiale di origine: è ristrutturato e indicizzato per la ricerca, alcune
+                informazioni grammaticali sono aggiunte secondo regole, alcune formulazioni sono rese uniformi e singoli
+                errori sono corretti. Lexema scrive definizioni solo in due casi: secondo una regola fissa, per i numeri
+                scritti in lettere, e a mano, per i significati che il Wikizionario non ha o lascia vuoti, ciascuno
+                tratto da una versione citata del Wiktionary in inglese.
+              </p>
+              <p className={LEGAL_PARAGRAPH}>
+                I significati inglesi che Lexema mostra accanto ad alcune definizioni sono in parte copiati dal{" "}
+                <ExternalLink language="it" className={LINK} href={EN_WIKTIONARY_URL}>
+                  Wiktionary in inglese
+                </ExternalLink>
+                , con licenza CC BY-SA 4.0, da una copia fissa delle sue voci italiane: l’estrazione di{" "}
+                <span className={LEGAL_UNBROKEN}>kaikki.org</span> costruita il 30 ottobre 2026 dal dump di Wiktionary
+                del 1 ottobre 2026, SHA-256{" "}
+                <span className={LEGAL_UNBROKEN}>f112deb9747b7f33f4247da4999dfba0aa739bb4aaff9dd42fdf0615918a9c11</span>
+                . Ciascun significato copiato riporta il link alla propria pagina.
+              </p>
+            </>
           ),
         },
         {
