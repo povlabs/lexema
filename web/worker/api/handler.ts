@@ -48,6 +48,12 @@ const REFUSAL: Readonly<Record<KeyRefusal, { readonly status: 401 | 403; readonl
 const planRequired = (origins: SiteOrigins): ErrorJson =>
   error("plan_required", `This key's account has no active plan. Choose one at ${origins.developers}/pricing.`);
 
+/** An answer's step timings as a `server-timing` header: `span;dur=12.3, candidates;dur=40`. */
+export const serverTiming = (timing: Readonly<Record<string, number>>): string =>
+  Object.entries(timing)
+    .map(([step, ms]) => `${step};dur=${Math.round(ms * 10) / 10}`)
+    .join(", ");
+
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 }
@@ -94,7 +100,7 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
       throw failure;
     });
     await limits.answered(reading.charge);
-    return json(answer.status, answer.body, headers);
+    return json(answer.status, answer.body, answer.timing === undefined ? headers : { ...headers, "server-timing": serverTiming(answer.timing) });
   } catch (failure) {
     // The database's message names tables and releases: it goes to the log.
     log.error("api request failed", {}, failure);

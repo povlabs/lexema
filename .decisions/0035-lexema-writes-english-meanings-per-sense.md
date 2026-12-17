@@ -1,7 +1,7 @@
 ---
 id: 0035
 title: Lexema may write its own English meaning for each sense, labelled as generated in the data and never on the page
-status: amended-in-part by [0038](0038-kaikki-enwiktionary-fills-english-meanings.md)
+status: amended-in-part by [0037](0037-pipeline-agents-write-english-meanings.md), [0038](0038-kaikki-enwiktionary-fills-english-meanings.md)
 date: 2026-11-16
 tags: [product, content, provenance]
 ---
@@ -66,6 +66,8 @@ The cost is a batch generation job, storage for one meaning per definition with 
 ## Records
 
 New term **English meaning**, defined in [.glossary/TERMS.md](../.glossary/TERMS.md) in the same change. The `translation` row's *Not* column is reworded so it no longer says no Lexema translation exists.
+
 ## Amendments
 
+- **Pipeline agents write the meanings, not a paid API (2026-11-16, recorded 2026-11-29).** [ADR 0037](0037-pipeline-agents-write-english-meanings.md) records Huey's [ruling](https://github.com/povlabs/lexema/issues/933#issuecomment-6924505482): "wtf, you had to do these not an api call". Meanings are picked or written by agent runs in the pipeline (GLM 5.3 or a local model), validated by a Lexema job and stored with their provenance. No paid or metered model API is called, and `meanings:batch` as built in #936 is replaced. Everything else in this record holds.
 - **A sense may take a copied English meaning from Kaikki's English Wiktionary extract (2026-12-02).** [ADR 0038](0038-kaikki-enwiktionary-fills-english-meanings.md) records Huey's acceptance, via Chief at 20:44 Europe/Rome: a sense that still lacks a placed Italian-page translation may take a `copied` gloss from a pinned extract in `povlabs/lexema-data`, under a named rule, before any agent pick or write. Rule 2's candidates are no longer only the page's `unplaced_translations`. Everything else in this record holds.

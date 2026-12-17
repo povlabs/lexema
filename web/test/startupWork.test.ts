@@ -111,6 +111,19 @@ test("the Worker loads no module that builds data at startup", async () => {
   assert.deepEqual(offences, []);
 });
 
+test("the bakkal model is loaded on a first tap, never in the Worker's global scope (lexema-tap-p1)", async () => {
+  const loadedBy = await runtimeGraph();
+  assert.ok(loadedBy.has("src/tagger/italian.ts"), "the walk never reached src/tagger/italian.ts");
+  const staticModel = /\b(?:import|export)\s[^;]*?\bfrom\s*["'][^"']*models\/it\.json["']|^\s*import\s*["'][^"']*models\/it\.json["']/m;
+  const offences: string[] = [];
+  for (const file of loadedBy.keys()) {
+    if (staticModel.test(await readFile(join(REPO, file), "utf8"))) offences.push(chainTo(file, loadedBy));
+  }
+  assert.deepEqual(offences, []);
+  const italian = await readFile(join(REPO, "src/tagger/italian.ts"), "utf8");
+  assert.match(italian, /\bimport\(\s*["']\.\/models\/it\.json\?raw["']\s*\)/, "the model is imported dynamically, as text");
+});
+
 test("the walk follows value imports and skips imports erased as types", () => {
   const source = [
     'import { evidenceUrl } from "./a.js";',

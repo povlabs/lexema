@@ -113,6 +113,28 @@ join lookup uses. It stops without timing if the two return different rows.
 a real archive instead. Why the two forms differ is in
 [the lookup design](./docs/LOOKUP_DESIGN.md#the-view-that-costs-four-orders-of-magnitude).
 
+### Time the tap
+
+`POST /v1/tap` ([docs/TAP.md](./docs/TAP.md)) answers with a `server-timing`
+header (`span`, `candidates`, `tagger`, `rank`, in ms) and logs one `tap`
+line without the sentence. Its bench and test set live in `web/bench/tap/` and
+read two things from this machine only: `TAP_DICTIONARY`, a SQLite dictionary
+seeded from the release archive, and a lisvo checkout (read-only), whose texts
+are never committed (the test set keeps their id, SHA-256 and offsets).
+
+```sh
+TAP_DICTIONARY=… pnpm run bench:tap local ../lisvo            # model cold load, heap, tagging and answer time, R0 accuracy
+TAP_PREVIEW_KEY_FILE=… pnpm run bench:tap preview ../lisvo direct https://<name>.api-preview.lexema.fyi
+TAP_DICTIONARY=… pnpm run tap:tags ../lisvo --check           # the ported tagger against lisvo's own, every test sentence
+```
+
+`tap:test-set:draw`, `tap:test-set:brief` and `tap:test-set:check` remake
+`src/bench/tap/testSet.jsonl`; how it was labelled is in
+[src/bench/tap/README.md](./src/bench/tap/README.md). A Worker's clock stands
+still between I/O, so on Cloudflare `tagger` and `rank` read 0 and the
+model's parse shows only in the first tap's end-to-end time; the local run
+gives those numbers.
+
 ### Diff every word page before and after a change
 
 ```sh
@@ -279,6 +301,7 @@ curl -i -H "X-API-Key: lx_…" "http://api.localhost:8790/v1/suggest?q=sal"
 curl -i -H "X-API-Key: lx_…" "http://api.localhost:8790/v1/nearby?q=mangare"
 curl -i -H "X-API-Key: lx_…" "http://api.localhost:8790/v1/random?pos=noun"
 curl -i -H "X-API-Key: lx_…" -H "content-type: application/json" -d '{"q":["sale","andavano"]}' "http://api.localhost:8790/v1/lookup/batch"
+curl -i -H "X-API-Key: lx_…" -H "content-type: application/json" -d '{"sentence":"Lui sale le scale.","offset":4,"source":"it","gloss":"it"}' "http://api.localhost:8790/v1/tap"
 ```
 
 `/inflect` takes `/lookup`'s grammar filters and is a 404 `unknown_lemma` for a
@@ -731,7 +754,7 @@ another already fetched, and runs
 src/
 ├── accounts/       # developer accounts, sign-in, and suspension; `pnpm run account`
 ├── api/            # API keys, call counts and per-key counters; `pnpm run api-key`
-├── bench/          # the exact-lookup benchmark and its synthetic corpus; `pnpm run bench:lookup`
+├── bench/          # the exact-lookup benchmark and its synthetic corpus; `pnpm run bench:lookup`; tap/ holds the tap's test set (tools in web/bench/tap/)
 ├── billing/        # plans, plan states and the Enterprise plan; `pnpm run plan`
 ├── cli.ts          # `pnpm run validate` — streams the file, writes the report
 ├── core/           # dataset-independent: record types, candidate resolver, report
@@ -746,6 +769,8 @@ src/
 ├── readerReport/   # readers' reports as a person reviews them; `pnpm run report`, and `report:issues` for production's
 ├── release/        # the monthly release CI runs: a new kaikki release stored, its facts added, a pull request opened; `pnpm run release:monthly`
 ├── source/         # gzip JSONL streaming and provenance refs
+├── tagger/         # the bakkal Italian part-of-speech tagger, ported from lisvo, and its model (CC BY-SA 4.0)
+├── tap/            # `/v1/tap`'s sentence, span and R0 ranking (docs/TAP.md)
 ├── update/         # a later release against the master; `pnpm run update:auto`, with optional `update:diff`, `update:select`, `update:apply`
 └── wikidataWords/  # Wikidata words (ADR 0033): the lexeme dump, the category table, the snapshot; `pnpm run wikidata-words:snapshot`, `pnpm run load:wikidata-words`
 web/                # the @lexema/web workspace: the Worker and the search page

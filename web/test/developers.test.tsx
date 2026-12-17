@@ -189,6 +189,7 @@ test("every error the docs list is one the API answers, with that status and cod
     invalid_query: () => send("lookup?q=", { key }),
     invalid_parameter: () => send("lookup?q=sale&pos=nouns", { key }),
     invalid_body: () => send("lookup/batch", { key, method: "POST", body: JSON.stringify({ q: [] }) }),
+    unsupported_mode: () => send("tap", { key, method: "POST", body: JSON.stringify({ sentence: "Lui sale le scale.", offset: 4, source: "it", gloss: "en" }) }),
     missing_key: () => send("lookup?q=sale"),
     invalid_key: () => send("lookup?q=sale", { key: "lx_not-a-key" }),
     revoked_key: () => send("lookup?q=sale", { key: revoked.key }),

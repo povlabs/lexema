@@ -21,8 +21,10 @@
       "@lexema/db/*": ["../src/db/*"],
       "@lexema/billing/*": ["../src/billing/*"],
       "@lexema/email/*": ["../src/email/*"],
-      "@lexema/log/*": ["../src/log/*"]
+      "@lexema/log/*": ["../src/log/*"],
+      "@lexema/tap/*": ["../src/tap/*"],
+      "@lexema/tagger/*": ["../src/tagger/*"]
     }
   },
-  "include": ["app", "builds", "components", "lib", "pageDiff", "worker", "test", "instrumentation.ts", "vite.config.ts", "worker-configuration.d.ts", "../src/lookup", "../src/italian", "../src/api", "../src/accounts", "../src/db/app"]
+  "include": ["app", "builds", "components", "lib", "pageDiff", "worker", "test", "bench", "instrumentation.ts", "vite.config.ts", "worker-configuration.d.ts", "../src/lookup", "../src/italian", "../src/api", "../src/accounts", "../src/db/app", "../src/tap", "../src/tagger"]
 }

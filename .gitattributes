@@ -1,3 +1,5 @@
 # The lockfile is generated. Collapsing it in review keeps a dependency change
 # from burying the hand-written diff beside it; `git diff` is unaffected.
 pnpm-lock.yaml linguist-generated=true
+# The bakkal model is copied byte for byte and checked by its SHA-256 (src/tagger/models/README.md).
+src/tagger/models/it.json -text -diff
