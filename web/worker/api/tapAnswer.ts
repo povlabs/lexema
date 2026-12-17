@@ -8,7 +8,7 @@
 
 import { lookup } from "@lexema/lookup/lookup.ts";
 import type { LookupDatabase } from "@lexema/lookup/database.ts";
-import { entryKey, type LemmaTarget, type LookupResult } from "@lexema/lookup/types.ts";
+import { entryKey, isFormOfReading, lemmasOfPartOfSpeech, type LemmaTarget, type LookupResult } from "@lexema/lookup/types.ts";
 import { italianTagger, italianTaggerLoaded } from "@lexema/tagger/italian.ts";
 import type { Tagger } from "@lexema/tagger/tagger.ts";
 import { rankR0, R0_RANKER, type Band, type R0Candidate, type R0Ranking, type RankedSense } from "@lexema/tap/r0.ts";
@@ -85,6 +85,21 @@ function lemmaReader(db: LookupDatabase, releaseId: string): LemmaReader {
   };
 }
 
+/**
+ * Start reading every lemma `candidatesOf` will ask `readLemma` for, all at
+ * once, so their reads share D1 round trips instead of following one another.
+ * The reader keeps each by word, so `candidatesOf` then awaits reads already
+ * on their way and builds exactly the candidates it builds without this. A
+ * failed read is left for `candidatesOf` to meet.
+ */
+function startLemmaReads(result: LookupResult, readLemma: LemmaReader): void {
+  if (result.outcome !== "found" || result.route.kind === "phrase") return;
+  for (const reading of result.readings) {
+    if (!isFormOfReading(reading)) continue;
+    for (const lemma of lemmasOfPartOfSpeech(reading.pos, reading.lemmaLinks)) readLemma(lemma).catch(() => undefined);
+  }
+}
+
 /** A candidate's senses: its top-level definitions in order, or one empty sense when it has none. */
 const sensesOf = (json: ResultJson): TapSense[] => {
   const definitions = json.definitions ?? [];
@@ -94,9 +109,9 @@ const sensesOf = (json: ResultJson): TapSense[] => {
 };
 
 /** The span's candidates as `/v1/lookup` makes them, each with its senses. */
-async function candidatesOfSpan(db: LookupDatabase, releaseId: string, result: LookupResult): Promise<TapCandidate[]> {
+async function candidatesOfSpan(result: LookupResult, readLemma: LemmaReader): Promise<TapCandidate[]> {
   if (result.outcome === "found") {
-    const candidates = await candidatesOf(result, lemmaReader(db, releaseId));
+    const candidates = await candidatesOf(result, readLemma);
     return candidates.map((candidate) => {
       const json = resultJson(candidate, OPEN_FILTERS, []);
       const grammar = matchOf(candidate).grammar;
@@ -136,6 +151,12 @@ export interface TapDependencies {
   releaseId: string;
   tagger?: () => Promise<Pick<Tagger, "tag">>;
   clock?: Clock;
+  /**
+   * Test-only: read in the order before the speed-fix round (the span, then
+   * the lookup, then each lemma in turn), the reference the overlapped reads
+   * are compared with byte for byte (web/test/tapEquivalence.test.ts).
+   */
+  sequential?: boolean;
 }
 
 /** What one tap did, for its log line: never the sentence, the word or the offset. */
@@ -157,6 +178,14 @@ export async function answerTap(request: TapRequest, dependencies: TapDependenci
   const { db, releaseId } = dependencies;
   const clock = dependencies.clock ?? (() => performance.now());
   const modelLoaded = italianTaggerLoaded();
+  const readLemma = lemmaReader(db, releaseId);
+  // Speed-fix round (PLAN-PERF): the span is the tapped word unless a longer
+  // window is found, so the word's own lookup, and the lemmas it names, are
+  // read beside the span's batch, in the same D1 round trips. The calls are
+  // the ones the sequential order makes, so the answer is the same.
+  const word = request.tapped.key;
+  const wordLookup = dependencies.sequential ? undefined : lookup({ db, releaseId, query: word });
+  if (wordLookup !== undefined) wordLookup.then((result) => startLemmaReads(result, readLemma), () => undefined);
   const reading: SpanReading = await readSpan({
     db,
     releaseId,
@@ -169,9 +198,10 @@ export async function answerTap(request: TapRequest, dependencies: TapDependenci
   const { span } = reading;
 
   const looked = clock();
-  const result = await lookup({ db, releaseId, query: span.key });
+  const result = wordLookup !== undefined && span.key === word ? await wordLookup : await lookup({ db, releaseId, query: span.key });
   if (result.outcome === "rejected") throw new Error("a span the tap read was refused by the lookup");
-  const candidates = await candidatesOfSpan(db, releaseId, result);
+  if (!dependencies.sequential) startLemmaReads(result, readLemma);
+  const candidates = await candidatesOfSpan(result, readLemma);
   const ranking = clock();
 
   const head = {

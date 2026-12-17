@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bandOf, DOWNWEIGHTED_LABELS, fitsTag, HIGH_FROM, MAX_ALTERNATES, MID_FROM, R0_RANKER, rankR0, scoreAt, type R0Candidate, type R0Sense } from "../src/tap/r0.js";
+import { bandOf, DOWNWEIGHTED_LABELS, fitsTag, HIGH_FROM, MAX_ALTERNATES, MID_MAX_SENSES, R0_RANKER, rankR0, scoreAt, type R0Candidate, type R0Sense } from "../src/tap/r0.js";
 
 type Sense = R0Sense & { id: string };
 type Candidate = R0Candidate<Sense> & { lemma: string };
@@ -41,12 +41,31 @@ test("one sense left is single, with no alternates", () => {
   assert.deepEqual(ranked.alternates, []);
 });
 
-test("bands sit on each side of the thresholds", () => {
-  assert.equal(bandOf(2, HIGH_FROM), "high");
-  assert.equal(bandOf(2, HIGH_FROM - 0.01), "mid");
-  assert.equal(bandOf(2, MID_FROM), "mid");
-  assert.equal(bandOf(2, MID_FROM - 0.01), "low");
+test("bands: single for one sense, high from HIGH_FROM, else mid for two senses left and low for more", () => {
+  assert.equal(MID_MAX_SENSES, 2);
   assert.equal(bandOf(1, 0), "single");
+  assert.equal(bandOf(2, HIGH_FROM), "high");
+  assert.equal(bandOf(6, HIGH_FROM), "high");
+  assert.equal(bandOf(2, HIGH_FROM - 0.01), "mid");
+  assert.equal(bandOf(2, 0.1), "mid");
+  assert.equal(bandOf(3, HIGH_FROM - 0.01), "low");
+  assert.equal(bandOf(3, 0.1), "low");
+});
+
+test("two plain senses left after the tag filter are mid, with the other as the one alternate", () => {
+  const ranked = rankR0([candidate("lavorare", "verb", 2), candidate("lavoro", "noun", 4)], "VERB");
+  assert.equal(ranked.filter, "tag");
+  assert.equal(ranked.considered, 2);
+  assert.equal(ranked.confidence, 0.1);
+  assert.equal(ranked.band, "mid");
+  assert.deepEqual(ids([ranked.pick, ...ranked.alternates]), ["lavorare#0", "lavorare#1"]);
+});
+
+test("three plain senses left are low", () => {
+  const ranked = rankR0([candidate("lavorare", "verb", 3)], "VERB");
+  assert.equal(ranked.confidence, 0.1);
+  assert.equal(ranked.band, "low");
+  assert.equal(ranked.alternates.length, 2);
 });
 
 test("senses of one lemma in source order are low, with up to three ranked alternates in the pick's shape", () => {
@@ -68,8 +87,8 @@ test("a downweighted label moves its sense after the rest, and a clear margin is
 });
 
 test("one plain sense before labelled ones is high: its margin over a labelled second is 0.55", () => {
-  // With r0-1's constants a margin is 0.1 (two plain senses) or 0.55 (a plain pick over a
-  // labelled second), so `mid` comes only from a retune; `bandOf` is tested at its thresholds above.
+  // With r0-1's scores a margin is 0.1 (two plain senses) or 0.55 (a plain pick over a
+  // labelled second); 0.55 is high however many senses are left.
   const ranked = rankR0([candidate("x", "noun", [[], ["raro"], ["raro"], ["raro"], ["raro"]])], "NOUN");
   assert.equal(ranked.band, "high");
   assert.equal(scoreAt(1, true), 0.45);
@@ -79,6 +98,15 @@ test("when no candidate fits the tag every candidate is kept and the band is low
   const ranked = rankR0([candidate("tenere", "verb", [[], ["figurato"]])], "NOUN");
   assert.equal(ranked.filter, "no-fit");
   assert.equal(ranked.considered, 2);
+  assert.equal(ranked.band, "low");
+  assert.equal(ranked.alternates.length, 1);
+});
+
+test("when no candidate fits the tag, two plain senses are low, not mid", () => {
+  const ranked = rankR0([candidate("tenere", "verb", 2)], "NOUN");
+  assert.equal(ranked.filter, "no-fit");
+  assert.equal(ranked.considered, 2);
+  assert.equal(ranked.confidence, 0.1);
   assert.equal(ranked.band, "low");
   assert.equal(ranked.alternates.length, 1);
 });

@@ -1,6 +1,8 @@
 // The tap's bench (PLAN "Bench"):
 //   local <lisvo> [out.json]                 Node: the bakkal model's cold load and heap, tagging time per
-//                                            sentence, answerTap time, and R0 accuracy against the test set
+//                                            sentence, answerTap time, R0 accuracy against the test set, and
+//                                            the D1 round trips and statements of each tap (through fromD1),
+//                                            each answer compared byte for byte with the sequential order
 //   preview <lisvo> <bench-url> <preview-url> [out.json]
 //                                            the bench Worker (lexema-tap-bench) POSTs every test-set row to
 //                                            the Preview's /v1/tap: one cold pass, then three warm passes
@@ -8,6 +10,7 @@
 // Preview API key (preview), read here and sent only to the bench Worker.
 
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -17,7 +20,10 @@ import { Passage, wordKey } from "@lexema/tap/sentence.ts";
 import { lookupBatch } from "@lexema/lookup/batch.ts";
 import { BAKKAL_IT_PATH, BAKKAL_IT_SHA256 } from "@lexema/tagger/italian.ts";
 import { ModelFile } from "@lexema/tagger/modelFile.ts";
-import { HIGH_FROM, MID_FROM, R0_RANKER } from "@lexema/tap/r0.ts";
+import { HIGH_FROM, MID_MAX_SENSES, R0_RANKER } from "@lexema/tap/r0.ts";
+import { readTap } from "@/worker/api/tapRequest.ts";
+import { answerTap } from "@/worker/api/tapAnswer.ts";
+import { countingD1 } from "./d1Counter.ts";
 import { allSentences, openDictionary, RELEASE, sentenceOf, TEST_SET, tapOf, type TestRow } from "./testSetCli.ts";
 
 const percentile = (values: readonly number[], p: number): number => {
@@ -51,8 +57,26 @@ async function local(lisvo: string, out?: string): Promise<void> {
   const tapMs: number[] = [];
   let scored = 0, top1 = 0, inAlternates = 0, posRight = 0, posScored = 0;
   const byBand: Record<string, { n: number; top1: number }> = {};
+  const rounds: number[] = [], statements: number[] = [], sequentialRounds: number[] = [], sequentialStatements: number[] = [];
+  const differing: string[] = [];
+  const sqlite = new DatabaseSync(process.env.TAP_DICTIONARY ?? "", { readOnly: true });
   for (const row of rows) {
     const sentence = sentenceOf(row, sentences);
+    // D1 round trips and statements, overlapped and in sequence, and the same bytes from both.
+    for (const all of [false, true]) {
+      const reading = readTap({ sentence, offset: row.offset, source: "it", gloss: "it", all });
+      if (!reading.ok) throw new Error(reading.message);
+      const overlapped = countingD1(sqlite);
+      const sequential = countingD1(sqlite);
+      const a = (await answerTap(reading.request, { db: overlapped.db, releaseId: RELEASE })).answer;
+      const b = (await answerTap(reading.request, { db: sequential.db, releaseId: RELEASE, sequential: true })).answer;
+      if (a.status !== b.status || JSON.stringify(a.body) !== JSON.stringify(b.body)) differing.push(`${row.id}${all ? " all" : ""}`);
+      if (all) continue;
+      rounds.push(overlapped.counts.rounds);
+      statements.push(overlapped.counts.statements);
+      sequentialRounds.push(sequential.counts.rounds);
+      sequentialStatements.push(sequential.counts.statements);
+    }
     // Tagging alone, on the tagger sentence the server reads.
     const passage = Passage.of(sentence);
     const tokens = TaggerTokens.of(passage);
@@ -87,10 +111,17 @@ async function local(lisvo: string, out?: string): Promise<void> {
   }
   const report = {
     ranker: R0_RANKER,
-    bands: { high_from: HIGH_FROM, mid_from: MID_FROM },
+    bands: { high_from: HIGH_FROM, mid_max_senses: MID_MAX_SENSES },
     model: { sha256: sha, matches: sha === BAKKAL_IT_SHA256, bytes: Buffer.byteLength(text), readMs: round(readMs), hashMs: round(hashMs), parseMs: round(parseMs), heapDeltaMB: round((heapAfter - heapBefore) / 2 ** 20) },
     taggingMs: stats(tagMs),
     answerTapMs: stats(tapMs),
+    d1: {
+      rounds: stats(rounds),
+      statements: stats(statements),
+      sequentialRounds: stats(sequentialRounds),
+      sequentialStatements: stats(sequentialStatements),
+      sameBytesAsSequential: { compared: 2 * rows.length, differing },
+    },
     accuracy: {
       rows: rows.length,
       scored,

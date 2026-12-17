@@ -23,8 +23,14 @@ export const R0_RANKER = "r0-1";
 
 /** `high` from this confidence up. */
 export const HIGH_FROM = 0.5;
-/** `mid` from this confidence up, below `HIGH_FROM`; `low` below it. */
-export const MID_FROM = 0.2;
+/**
+ * `mid` below `HIGH_FROM` when no more than this many senses are left after
+ * the tag filter; `low` with more. Retuned in the speed-fix round (PLAN-PERF,
+ * PM item 6): `confidence` only takes 1, 0.55 or 0.1, so a confidence
+ * threshold could never give `mid`; two senses left are right 86 % of the time
+ * on the test set, three or more about half.
+ */
+export const MID_MAX_SENSES = 2;
 /** The most alternates a `mid` or `low` answer carries. */
 export const MAX_ALTERNATES = 3;
 /** How much each place down the order lowers a sense's score, of 1. */
@@ -112,7 +118,7 @@ const twoDecimals = (value: number): number => Math.round(value * 100) / 100;
 export function bandOf(senses: number, confidence: number): Band {
   if (senses === 1) return "single";
   if (confidence >= HIGH_FROM) return "high";
-  if (confidence >= MID_FROM) return "mid";
+  if (senses <= MID_MAX_SENSES) return "mid";
   return "low";
 }
 
