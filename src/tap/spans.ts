@@ -98,6 +98,14 @@ export interface SpanReading {
   timings: { span: number; tagger: number };
 }
 
+/** The keys the span's one batch reads: the tapped word, each window around it, and each word of its tagger sentence. */
+export function spanQueries(passage: Passage, tapped: WordToken): string[] {
+  const windows = windowsAround(passage, tapped);
+  const tagging = taggerSentence(passage, tapped);
+  const tokenKeys = tagging.kind === "whole" ? tagging.sentence.map((token) => tokenKey(token.form)) : [];
+  return [...new Set([tapped.key, ...windows.map((window) => window.key), ...tokenKeys.filter((key) => key !== undefined)])];
+}
+
 /** The clock timings read: `performance.now()`, which a Worker advances only on I/O. */
 export type Clock = () => number;
 
@@ -131,7 +139,7 @@ export async function readSpan({
   const windows = windowsAround(passage, tapped);
   const tagging = taggerSentence(passage, tapped);
   const tokenKeys = tagging.kind === "whole" ? tagging.sentence.map((token) => tokenKey(token.form)) : [];
-  const queries = [...new Set([tapped.key, ...windows.map((window) => window.key), ...tokenKeys.filter((key) => key !== undefined)])];
+  const queries = spanQueries(passage, tapped);
   const read = await batch({ db, releaseId, queries });
   const answerOf = new Map<string, BatchAnswer>(queries.map((query, at) => [query, read.answers[at]]));
   const found = windows.find((window) => answerOf.get(window.key)?.outcome === "found");

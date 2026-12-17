@@ -7,12 +7,14 @@
 // one request, release and ranker always give the same bytes.
 
 import { lookup } from "@lexema/lookup/lookup.ts";
+import { shapeKeysOf } from "@lexema/lookup/wordShape.ts";
 import type { LookupDatabase } from "@lexema/lookup/database.ts";
 import { entryKey, isFormOfReading, lemmasOfPartOfSpeech, type LemmaTarget, type LookupResult } from "@lexema/lookup/types.ts";
 import { italianTagger, italianTaggerLoaded } from "@lexema/tagger/italian.ts";
 import type { Tagger } from "@lexema/tagger/tagger.ts";
 import { rankR0, R0_RANKER, type Band, type R0Candidate, type R0Ranking, type RankedSense } from "@lexema/tap/r0.ts";
-import { readSpan, type Clock, type SpanReading } from "@lexema/tap/spans.ts";
+import { waveReader } from "@lexema/tap/read.ts";
+import { readSpan, spanQueries, windowsAround, type Clock, type SpanReading } from "@lexema/tap/spans.ts";
 import type { Answer, Timing } from "./answer.ts";
 import { candidatesOf, declaredLemmaJson, idOf, matchOf, resultJson, type GrammarPlace, type LemmaReader, type ResultJson } from "./lookupAnswer.ts";
 import { readLookupFilters, type LookupFilters } from "./lookupFilters.ts";
@@ -157,6 +159,11 @@ export interface TapDependencies {
    * are compared with byte for byte (web/test/tapEquivalence.test.ts).
    */
   sequential?: boolean;
+  /**
+   * Test-only: false reads every statement from `db` as it is asked
+   * (overlapped, without the wave reader of src/tap/read.ts).
+   */
+  waves?: boolean;
 }
 
 /** What one tap did, for its log line: never the sentence, the word or the offset. */
@@ -173,9 +180,42 @@ export interface TapTrace {
   timings: Timing;
 }
 
-/** Answer one tap the endpoint has read. */
+/**
+ * The keys the tap's lookups may read as words: the span's batch, every word
+ * of the passage, and the spellings word shape reads for each (`shapeKeysOf`).
+ */
+function tapKeys(request: TapRequest): string[] {
+  const keys = [...spanQueries(request.passage, request.tapped), ...request.passage.words.map((word) => word.key)];
+  return [...new Set([...keys, ...keys.filter((key) => !key.includes(" ")).flatMap(shapeKeysOf)])];
+}
+
+/**
+ * Answer one tap the endpoint has read. Without `all`, the dictionary is read
+ * through the tap's wave reader (src/tap/read.ts), which sends the reads the
+ * lookups will make ahead, in the first D1 round trip; if any answer it gave
+ * may not be D1's own (a read failed, or the release's rows changed), the tap
+ * is answered again straight from the dictionary. With `all`, the lookups
+ * read the dictionary directly.
+ */
 export async function answerTap(request: TapRequest, dependencies: TapDependencies): Promise<{ answer: Answer; trace: TapTrace }> {
-  const { db, releaseId } = dependencies;
+  if (request.all || dependencies.sequential || dependencies.waves === false) return answerFrom(request, dependencies, dependencies.db);
+  const reader = waveReader(dependencies.db, {
+    releaseId: dependencies.releaseId,
+    words: [request.tapped.key, ...windowsAround(request.passage, request.tapped).map((window) => window.key)],
+    keys: tapKeys(request),
+  });
+  let answered: { answer: Answer; trace: TapTrace };
+  try {
+    answered = await answerFrom(request, dependencies, reader.db);
+  } catch (failure) {
+    if (await reader.settled()) throw failure;
+    return answerFrom(request, dependencies, dependencies.db);
+  }
+  return (await reader.settled()) ? answered : answerFrom(request, dependencies, dependencies.db);
+}
+
+async function answerFrom(request: TapRequest, dependencies: TapDependencies, db: LookupDatabase): Promise<{ answer: Answer; trace: TapTrace }> {
+  const { releaseId } = dependencies;
   const clock = dependencies.clock ?? (() => performance.now());
   const modelLoaded = italianTaggerLoaded();
   const readLemma = lemmaReader(db, releaseId);
