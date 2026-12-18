@@ -153,6 +153,8 @@ export interface TapDependencies {
   releaseId: string;
   tagger?: () => Promise<Pick<Tagger, "tag">>;
   clock?: Clock;
+  /** Wall-clock timestamp (ms since epoch) for waveReader cooldown; defaults to `Date.now()`. */
+  now?: number;
   /**
    * Test-only: read in the order before the speed-fix round (the span, then
    * the lookup, then each lemma in turn), the reference the overlapped reads
@@ -203,6 +205,7 @@ export async function answerTap(request: TapRequest, dependencies: TapDependenci
     releaseId: dependencies.releaseId,
     words: [request.tapped.key, ...windowsAround(request.passage, request.tapped).map((window) => window.key)],
     keys: tapKeys(request),
+    now: dependencies.now,
   });
   let answered: { answer: Answer; trace: TapTrace };
   try {

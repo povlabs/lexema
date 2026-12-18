@@ -26,6 +26,7 @@ import { log } from "@lexema/log/requestLog.ts";
 import { originsOf, type SiteOrigins } from "../shared/hosts.ts";
 import { error, type ApiContext, type ErrorJson } from "./answer.ts";
 import { ROUTES } from "./endpoints.ts";
+import { AuthCache } from "./keyCache.ts";
 import { keyStanding, type LimitHeaders } from "./keyLimits.ts";
 import { meteringOver, type MeteringBindings } from "./metering.ts";
 
@@ -58,18 +59,27 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   return Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 }
 
+const isolateAuthCache = new AuthCache();
+
 /** Answer one API request. */
 export async function handleApi(request: Request, context: ApiContext): Promise<Response> {
-  const { appDb, now, metering } = context;
+  const { appDb, now, metering, waitUntil, authCache } = context;
   let headers: LimitHeaders = {};
   const url = new URL(request.url);
   try {
-    const authentication = await authenticate(appDb, request.headers.get("x-api-key"), now);
+    const authentication = await authenticate(appDb, request.headers.get("x-api-key"), now, {
+      defer: waitUntil,
+      cache: authCache,
+      onDeferredError: (err) => log.error("api key last-used stamp failed", {}, err),
+    });
     if (authentication.outcome === "refused") {
       const { status, body } = REFUSAL[authentication.refusal];
       return json(status, body);
     }
-    const standing = keyStanding(authentication.key, appDb, metering, now);
+    const standing = keyStanding(authentication.key, appDb, metering, now, {
+      defer: waitUntil,
+      onDeferredError: (err) => log.error("api minute sweep failed", {}, err),
+    });
     if (standing.outcome === "plan-required") return json(402, planRequired(originsOf(url.hostname)));
     const { limits } = standing;
     // Refused before its calls are counted: the headers say where the key stands, and nothing is spent.
@@ -99,7 +109,11 @@ export async function handleApi(request: Request, context: ApiContext): Promise<
       await admission.giveBack().catch((lost: unknown) => log.error("api give-back failed", {}, lost));
       throw failure;
     });
-    await limits.answered(reading.charge);
+    if (waitUntil !== undefined) {
+      waitUntil(limits.answered(reading.charge).catch((err: unknown) => log.error("api usage record failed", {}, err)));
+    } else {
+      await limits.answered(reading.charge);
+    }
     return json(answer.status, answer.body, answer.timing === undefined ? headers : { ...headers, "server-timing": serverTiming(answer.timing) });
   } catch (failure) {
     // The database's message names tables and releases: it goes to the log.
@@ -144,7 +158,7 @@ const unavailable = (): Response => json(503, error("unavailable", "The request 
  * Answer a request `api.lexema.fyi` routed to the API. A Worker missing either
  * D1 binding answers 503, as a failed read does.
  */
-export async function answerApi<E extends ApiBindings>(request: Request, env: E): Promise<Response> {
+export async function answerApi<E extends ApiBindings>(request: Request, env: E, ctx?: ExecutionContext): Promise<Response> {
   if (env.DB === undefined || env.APP_DB === undefined) {
     const missing = env.DB === undefined ? "DB" : "APP_DB";
     log.error("api request failed", {}, new Error(`no D1 binding: this Worker has no ${missing}`));
@@ -165,6 +179,8 @@ export async function answerApi<E extends ApiBindings>(request: Request, env: E)
     releaseId: env.LEXEMA_RELEASE,
     now: Date.now(),
     metering: meteringOver(env),
+    waitUntil: typeof ctx?.waitUntil === "function" ? (work) => ctx.waitUntil(work) : undefined,
+    authCache: isolateAuthCache,
   });
 }
 

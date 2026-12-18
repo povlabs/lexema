@@ -100,6 +100,29 @@ export type KeyRefusal = "missing" | "unknown" | "revoked" | "expired" | "suspen
 
 export type Authentication = { outcome: "accepted"; key: ApiKey } | { outcome: "refused"; refusal: KeyRefusal };
 
+/** An accepted key held in an in-isolate cache; refusals are never stored. */
+export interface AuthCacheEntry {
+  readonly key: ApiKey;
+  readonly expiresAt: string | null;
+  lastUsedAt: string | null;
+}
+
+/** Optional short-TTL cache for accepted keys, keyed by SHA-256 hex hash. */
+export interface AuthKeyCache {
+  get(keyHash: string, now: number): AuthCacheEntry | undefined;
+  set(keyHash: string, entry: AuthCacheEntry, now: number): void;
+}
+
+/** Optional hooks for deferring housekeeping writes and caching accepted keys. */
+export interface AuthenticateOptions {
+  /** Schedule non-blocking work (e.g. Cloudflare `ctx.waitUntil`); when omitted, awaited synchronously. */
+  defer?: (work: Promise<unknown>) => void;
+  /** Short-TTL cache for accepted keys only. */
+  cache?: AuthKeyCache;
+  /** Called if a deferred `last_used_at` stamp rejects. */
+  onDeferredError?: (error: unknown) => void;
+}
+
 /**
  * The key a presented one hashes to, through the unique index on `key_hash`,
  * with its owner's plan rows (#263) and suspension (#573) in the same read:
@@ -147,22 +170,42 @@ export const lastUsedIsStale = (lastUsedAt: string | null, now: number): boolean
  * `now` when it is more than a minute old, so a key's calls write it at most
  * once a minute (#261).
  */
-export async function authenticate(db: AppTables, presented: string | null, now: number): Promise<Authentication> {
+export async function authenticate(db: AppTables, presented: string | null, now: number, options?: AuthenticateOptions): Promise<Authentication> {
   const key = presented?.trim() ?? "";
   if (key === "") return { outcome: "refused", refusal: "missing" };
-  const [row] = await keyByHashQuery(db.app, await hashApiKey(key));
-  if (row === undefined) return { outcome: "refused", refusal: "unknown" };
+  const hash = await hashApiKey(key);
   const at = new Date(now).toISOString();
+  const stamp = async (keyId: number): Promise<void> => {
+    const work = stampLastUsedQuery(db.app, keyId, at, new Date(now - LAST_USED_EVERY_MS).toISOString());
+    if (options?.defer !== undefined) {
+      options.defer(Promise.resolve(work).catch((err) => options.onDeferredError?.(err)));
+    } else {
+      await work;
+    }
+  };
+
+  const cached = options?.cache?.get(hash, now);
+  if (cached !== undefined) {
+    if (lastUsedIsStale(cached.lastUsedAt, now)) {
+      cached.lastUsedAt = at;
+      await stamp(cached.key.keyId);
+    }
+    return { outcome: "accepted", key: cached.key };
+  }
+
+  const [row] = await keyByHashQuery(db.app, hash);
+  if (row === undefined) return { outcome: "refused", refusal: "unknown" };
   if (row.revokedAt !== null) return { outcome: "refused", refusal: "revoked" };
   if (row.expiresAt !== null && row.expiresAt <= at) return { outcome: "refused", refusal: "expired" };
   if (row.owner !== null && isSuspended(row.owner)) return { outcome: "refused", refusal: "suspended" };
-  if (lastUsedIsStale(row.lastUsedAt, now)) {
-    await stampLastUsedQuery(db.app, row.keyId, at, new Date(now - LAST_USED_EVERY_MS).toISOString());
+  let lastUsedAt = row.lastUsedAt;
+  if (lastUsedIsStale(lastUsedAt, now)) {
+    lastUsedAt = at;
+    await stamp(row.keyId);
   }
-  return {
-    outcome: "accepted",
-    key: { keyId: row.keyId, label: row.label, holder: holderOf(row), endpoints: endpointsOfColumn(row.endpoints) },
-  };
+  const acceptedKey: ApiKey = { keyId: row.keyId, label: row.label, holder: holderOf(row), endpoints: endpointsOfColumn(row.endpoints) };
+  options?.cache?.set(hash, { key: acceptedKey, expiresAt: row.expiresAt, lastUsedAt }, now);
+  return { outcome: "accepted", key: acceptedKey };
 }
 
 /** What a new admin key is given. */
