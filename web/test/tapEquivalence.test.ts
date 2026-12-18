@@ -82,6 +82,9 @@ const SENTENCES = [
   "Andavano a casa della nonna.",
   "La parola xyzzy non esiste.",
   "Signora, Le porto il pane domani mattina.",
+  "Completa con il verbo avere.",
+  "Che cosa ha fatto?",
+  "Ho avuto paura di essere in ritardo.",
 ];
 
 /** One tap, its status, its body's bytes and the round trips it made. */
