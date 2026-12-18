@@ -126,3 +126,152 @@ test("the sequential order takes 7 or more round trips on the same words", async
   const taps = await everyTap(true);
   assert.ok(taps.some((tap) => tap.rounds >= 7), `at most ${Math.max(...taps.map((tap) => tap.rounds))}`);
 });
+
+test("waveReader bounds headwords to two-word window prefixes and decouples proverbs from headwords", async () => {
+  forgetLearnedReads();
+  // Warm up on a sentence with multi-word windows.
+  await everyTap(false);
+
+  const capturedSql: string[] = [];
+  const reading = readTap({ sentence: "Adesso vado via, ci vediamo domani.", offset: 7, source: "it", gloss: "it" });
+  assert.ok(reading.ok);
+  const run = (sql: string, params: SqlValue[]) => {
+    capturedSql.push(sql);
+    return { results: sqlite.prepare(sql).all(...(params as never[])) };
+  };
+  const statement = (sql: string, params: SqlValue[] = []): D1StatementLike & { sql: string; params: SqlValue[] } => ({
+    sql,
+    params,
+    bind: (...bound: SqlValue[]) => statement(sql, bound),
+    all: async <T,>() => run(sql, params) as { results: T[] },
+  });
+  const d1: D1Like = {
+    prepare: (sql) => statement(sql),
+    batch: async (statements) =>
+      statements.map((each) => {
+        const { sql, params } = each as unknown as { sql: string; params: SqlValue[] };
+        return run(sql, params);
+      }),
+  };
+  const { answer } = await answerTap(reading.request, { db: fromD1(d1), releaseId: RELEASE, clock: () => 0 });
+  assert.equal(answer.status, 200);
+  // No whole-sentence single-word open prefix scan (the pre-fix bug).
+  assert.ok(
+    capturedSql.every((sql) => !sql.includes("lf.surface_key > l2.w || ' '")),
+    "waveReader must not run single-word open prefix scans over l2",
+  );
+  // proverbs JSON extraction must never be coupled with headwords CTE (cand/split/h).
+  const proverbQueries = capturedSql.filter((sql) => sql.includes("'$.proverbs'"));
+  assert.ok(proverbQueries.length > 0, "expected proverbs read-ahead");
+  assert.ok(
+    proverbQueries.every((sql) => !sql.includes("cand(k)")),
+    "proverbs queries must not inline the headwords CTE",
+  );
+});
+
+test("transient D1 error falls back cleanly and resumes read-ahead after 5 s cooldown", async () => {
+  forgetLearnedReads();
+  await everyTap(false); // warm up learned statements
+
+  const sentence = "Lui sale le scale.";
+  const reading = readTap({ sentence, offset: 4, source: "it", gloss: "it" });
+  assert.ok(reading.ok);
+  const reference = await tap(sentence, 4, false, true);
+
+  // Inject a transient D1 error on the first round-1 batch only; fallback to plain db succeeds.
+  let failOnce = true;
+  const transientDb = (): { db: LookupDatabase; counts: { rounds: number; statements: number } } => {
+    const counts = { rounds: 0, statements: 0 };
+    const run = (sql: string, params: SqlValue[]) => {
+      counts.statements++;
+      return { results: sqlite.prepare(sql).all(...(params as never[])) };
+    };
+    const statement = (sql: string, params: SqlValue[] = []): D1StatementLike & { sql: string; params: SqlValue[] } => ({
+      sql,
+      params,
+      bind: (...bound: SqlValue[]) => statement(sql, bound),
+      all: async <T,>() => {
+        counts.rounds++;
+        return run(sql, params) as { results: T[] };
+      },
+    });
+    const d1: D1Like = {
+      prepare: (sql) => statement(sql),
+      batch: async (statements) => {
+        counts.rounds++;
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("D1_ERROR: Network connection lost");
+        }
+        return statements.map((each) => {
+          const { sql, params } = each as unknown as { sql: string; params: SqlValue[] };
+          return run(sql, params);
+        });
+      },
+    };
+    return { db: fromD1(d1), counts };
+  };
+
+  const t0 = 1_000_000;
+  const duringFailure = transientDb();
+  const res1 = await answerTap(reading.request, { db: duringFailure.db, releaseId: RELEASE, clock: () => 0, now: t0 });
+  assert.equal(res1.answer.status, reference.status);
+  assert.equal(JSON.stringify(res1.answer.body), reference.body);
+
+  // During the 5 s cooldown, read-ahead stays paused (> 2 rounds, no speculative burst).
+  const duringCooldown = countingD1();
+  const res2 = await answerTap(reading.request, { db: duringCooldown.db, releaseId: RELEASE, clock: () => 0, now: t0 + 2_000 });
+  assert.equal(JSON.stringify(res2.answer.body), reference.body);
+  assert.ok(duringCooldown.counts.rounds > 2, `expected read-ahead paused during cooldown, got ${duringCooldown.counts.rounds} rounds`);
+
+  // Once now >= t0 + 5_000, read-ahead automatically resumes (<= 2 rounds).
+  const afterCooldown = countingD1();
+  const res3 = await answerTap(reading.request, { db: afterCooldown.db, releaseId: RELEASE, clock: () => 0, now: t0 + 5_001 });
+  assert.equal(JSON.stringify(res3.answer.body), reference.body);
+  assert.ok(afterCooldown.counts.rounds <= 2, `expected read-ahead to recover after cooldown, got ${afterCooldown.counts.rounds} rounds`);
+});
+
+test("deterministic SQLite compile/schema error permanently latches aheadBroken while falling back cleanly", async () => {
+  forgetLearnedReads();
+  await everyTap(false); // warm up learned statements
+
+  const sentence = "Lui sale le scale.";
+  const reading = readTap({ sentence, offset: 4, source: "it", gloss: "it" });
+  assert.ok(reading.ok);
+  const reference = await tap(sentence, 4, false, true);
+
+  let failOnce = true;
+  const run = (sql: string, params: SqlValue[]) => ({ results: sqlite.prepare(sql).all(...(params as never[])) });
+  const statement = (sql: string, params: SqlValue[] = []): D1StatementLike & { sql: string; params: SqlValue[] } => ({
+    sql,
+    params,
+    bind: (...bound: SqlValue[]) => statement(sql, bound),
+    all: async <T,>() => run(sql, params) as { results: T[] },
+  });
+  const d1: D1Like = {
+    prepare: (sql) => statement(sql),
+    batch: async (statements) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("SQLITE_ERROR: no such column: bogus");
+      }
+      return statements.map((each) => {
+        const { sql, params } = each as unknown as { sql: string; params: SqlValue[] };
+        return run(sql, params);
+      });
+    },
+  };
+
+  const t0 = 2_000_000;
+  const res1 = await answerTap(reading.request, { db: fromD1(d1), releaseId: RELEASE, clock: () => 0, now: t0 });
+  assert.equal(JSON.stringify(res1.answer.body), reference.body);
+
+  // Even well after the 5 s transient cooldown, permanent SQLite error keeps read-ahead latched off.
+  const later = countingD1();
+  const res2 = await answerTap(reading.request, { db: later.db, releaseId: RELEASE, clock: () => 0, now: t0 + 60_000 });
+  assert.equal(JSON.stringify(res2.answer.body), reference.body);
+  assert.ok(later.counts.rounds > 2, `expected permanent SQL error to keep read-ahead latched off, got ${later.counts.rounds} rounds`);
+
+  // Clean up isolate state for any subsequent tests.
+  forgetLearnedReads();
+});

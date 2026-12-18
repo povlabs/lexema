@@ -8,6 +8,7 @@
 import type { Charge } from "@lexema/api/calls.ts";
 import type { AppTables } from "@lexema/db/app/database.ts";
 import type { LookupDatabase } from "@lexema/lookup/database.ts";
+import type { AuthCache } from "./keyCache.ts";
 import type { Metering } from "./metering.ts";
 
 /** What one request needs from the Worker around it. */
@@ -22,6 +23,10 @@ export interface ApiContext {
   now: number;
   /** An owned key's account meter and rate bindings. */
   metering: Metering;
+  /** Schedule post-response work (`ctx.waitUntil`); when omitted (e.g. unit tests), awaited synchronously. */
+  waitUntil?: (work: Promise<unknown>) => void;
+  /** Bounded in-isolate cache for accepted API keys; wired by `answerApi`, omitted in unit tests unless supplied. */
+  authCache?: AuthCache;
 }
 
 /**

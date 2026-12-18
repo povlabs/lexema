@@ -22,7 +22,7 @@ import type { AdmissionOutcome } from "@lexema/api/accountMeter.ts";
 import { accountRate, rateKey } from "@lexema/api/accountRate.ts";
 import type { Charge } from "@lexema/api/calls.ts";
 import type { ApiKey } from "@lexema/api/keys.ts";
-import { chargeCalls, countMinute, peekMinute } from "@lexema/api/usage.ts";
+import { chargeCalls, countMinute, peekMinute, type CountMinuteOptions } from "@lexema/api/usage.ts";
 import { serving, type Period, type PlanLimits } from "@lexema/billing/plans.ts";
 import type { AppTables } from "@lexema/db/app/database.ts";
 import { withinRate, type Metering } from "./metering.ts";
@@ -64,19 +64,19 @@ export const RATE_WINDOW_SECONDS = 60;
 export const secondsToReset = (period: Period, now: number): number => Math.max(1, Math.ceil((period.end - now) / 1000));
 
 /** What a key's request may do at `now`: an admin key's own limits, or an owned key's plan's, or nothing. */
-export function keyStanding(key: ApiKey, db: AppTables, metering: Metering, now: number): KeyStanding {
-  if (key.holder.kind === "admin") return { outcome: "limited", limits: adminLimits(key, key.holder.perMinuteLimit, db, now) };
+export function keyStanding(key: ApiKey, db: AppTables, metering: Metering, now: number, options?: CountMinuteOptions): KeyStanding {
+  if (key.holder.kind === "admin") return { outcome: "limited", limits: adminLimits(key, key.holder.perMinuteLimit, db, now, options) };
   const plan = serving(key.holder.plan, now);
   if (!plan.serving) return { outcome: "plan-required" };
   return { outcome: "limited", limits: ownedLimits(key.keyId, key.holder.accountId, plan.limits, plan.period, metering, now) };
 }
 
-function adminLimits(key: ApiKey, perMinute: number, db: AppTables, now: number): KeyLimits {
+function adminLimits(key: ApiKey, perMinute: number, db: AppTables, now: number, options?: CountMinuteOptions): KeyLimits {
   return {
     perMinute,
     uncounted: async () => (await peekMinute(db, key.keyId, perMinute, now)).headers(),
     admit: async (calls) => {
-      const window = await countMinute(db, key.keyId, perMinute, calls, now);
+      const window = await countMinute(db, key.keyId, perMinute, calls, now, options);
       return window.admitted
         ? // Charged to its day only once answered: a failed answer has nothing to give back.
           { admitted: true, headers: window.headers(), giveBack: async () => {} }

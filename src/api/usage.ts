@@ -86,13 +86,33 @@ export const minuteCallsQuery = (db: AppDatabase, keyId: number, minute: number)
 export const sweepMinutesQuery = (db: AppDatabase, keyId: number, minute: number) =>
   db.delete(apiKeyMinute).where(and(eq(apiKeyMinute.keyId, keyId), lt(apiKeyMinute.minute, minute)));
 
+/** Optional hook for deferring finished-minute cleanup via `ctx.waitUntil`. */
+export interface CountMinuteOptions {
+  defer?: (work: Promise<unknown>) => void;
+  onDeferredError?: (error: unknown) => void;
+}
+
 /** Count a request's calls against an admin key's current minute. */
-export async function countMinute(db: AppTables, keyId: number, limit: number, calls: number, now: number): Promise<MinuteWindow> {
+export async function countMinute(
+  db: AppTables,
+  keyId: number,
+  limit: number,
+  calls: number,
+  now: number,
+  options?: CountMinuteOptions,
+): Promise<MinuteWindow> {
   const minute = minuteOf(now);
   const [row] = await countMinuteQuery(db.app, keyId, minute, calls);
   if (row === undefined) throw new Error(`key ${keyId}'s minute was not counted`);
   // The first request of a minute is the one that finds the last minute over.
-  if (row.requests === calls) await sweepMinutesQuery(db.app, keyId, minute);
+  if (row.requests === calls) {
+    const sweep = sweepMinutesQuery(db.app, keyId, minute);
+    if (options?.defer !== undefined) {
+      options.defer(Promise.resolve(sweep).catch((err) => options.onDeferredError?.(err)));
+    } else {
+      await sweep;
+    }
+  }
   return new MinuteWindow(limit, row.requests, minute, now);
 }
 
