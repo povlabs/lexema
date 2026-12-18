@@ -343,23 +343,20 @@ export function waveReader(
     const adjPairs = windowAdjacentPairs(multiWordWindows);
     const hasWindowPhrases = windowWords.length > 0 && firstPairs.length > 0;
 
-    const e12Cte =
+    const edgeCte =
       "l0(w) AS (SELECT value FROM json_each(" + literal(JSON.stringify(windowWords)) + "))" +
-      ", e12(w, l) AS MATERIALIZED (" +
+      ", edge(w, l) AS MATERIALIZED (" +
       "SELECT w, w FROM l0" +
       " UNION SELECT lf.surface_key, e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'headword' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0) AND e.target_word_key IS NOT NULL" +
       " UNION SELECT lf.surface_key, e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0 WHERE w NOT IN " + auxKeys + ") AND e.target_word_key IS NOT NULL" + notAuxiliary +
+      " UNION SELECT lf.surface_key, hw.surface_key FROM lookup_form lf JOIN lookup_form hw ON hw.record_id = lf.record_id AND hw.origin = 'headword' WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0 WHERE w NOT IN " + auxKeys + ")" + notAuxiliary +
       ")";
     const pclTailCte =
       ", adj(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(" + literal(JSON.stringify(adjPairs)) + "))" +
-      ", pc(w) AS MATERIALIZED (SELECT DISTINCT adj.b FROM adj JOIN e12 ON e12.w = adj.a WHERE e12.l IN " + auxKeys + ")" +
-      ", pcl(value) AS MATERIALIZED (SELECT DISTINCT e12.l FROM pc JOIN e12 ON e12.w = pc.w)";
-    const pclCte = e12Cte + pclTailCte;
-    const edgeAndPrefixesTailCte =
-      ", edge(w, l) AS MATERIALIZED (" +
-      "SELECT w, l FROM e12" +
-      " UNION SELECT lf.surface_key, hw.surface_key FROM lookup_form lf JOIN lookup_form hw ON hw.record_id = lf.record_id AND hw.origin = 'headword' WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0 WHERE w NOT IN " + auxKeys + ")" + notAuxiliary +
-      ")" +
+      ", pc(w) AS MATERIALIZED (SELECT DISTINCT adj.b FROM adj JOIN edge ON edge.w = adj.a WHERE edge.l IN " + auxKeys + ")" +
+      ", pcl(value) AS MATERIALIZED (SELECT DISTINCT edge.l FROM pc JOIN edge ON edge.w = pc.w)";
+    const pclCte = edgeCte + pclTailCte;
+    const prefixesTailCte =
       ", l2(w) AS MATERIALIZED (SELECT DISTINCT l FROM edge)" +
       ", p0(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(" + literal(JSON.stringify(firstPairs)) + "))" +
       ", p2(prefix) AS MATERIALIZED (SELECT DISTINCT e1.l || ' ' || e2.l FROM p0 JOIN edge e1 ON e1.w = p0.a JOIN edge e2 ON e2.w = p0.b)";
@@ -367,7 +364,7 @@ export function waveReader(
       ", cand(k) AS MATERIALIZED (SELECT DISTINCT lf.surface_key FROM (" + served + ") sr CROSS JOIN p2 CROSS JOIN lookup_form lf ON lf.release_id = sr.release_id AND lf.origin = 'headword' AND lf.surface_key >= p2.prefix AND lf.surface_key < p2.prefix || '!')" +
       ", split(k, rest, ok) AS (SELECT k, k || ' ', 1 FROM cand UNION ALL SELECT k, substr(rest, instr(rest, ' ') + 1), ok AND substr(rest, 1, instr(rest, ' ') - 1) IN (SELECT w FROM l2) FROM split WHERE rest <> '')" +
       ", h(value) AS (SELECT k FROM split WHERE rest = '' GROUP BY k HAVING min(ok) = 1 UNION SELECT lf.surface_key FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key IN (SELECT w FROM l2))";
-    const headwordsCte = e12Cte + edgeAndPrefixesTailCte + headwordsTailCte;
+    const headwordsCte = edgeCte + prefixesTailCte + headwordsTailCte;
 
     const wrapWith = (cte: string, body: string, recursive = false): DictionaryRead =>
       ("SELECT * FROM (WITH " + (recursive ? "RECURSIVE " : "") + cte + " " + body + ")") as DictionaryRead;
@@ -675,7 +672,7 @@ export function waveReader(
         dispatchGroup(
           (items, includeFixed) => {
             const needHeadwords = items.some((item) => item.isHeadwordSpelling);
-            const cte = e12Cte + pclTailCte + edgeAndPrefixesTailCte + (needHeadwords ? headwordsTailCte : "");
+            const cte = edgeCte + pclTailCte + prefixesTailCte + (needHeadwords ? headwordsTailCte : "");
             return wrapWith(cte, selectList(gPhraseFixed, items, includeFixed), needHeadwords);
           },
           gPhraseItems,
