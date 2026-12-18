@@ -1,7 +1,7 @@
 // The tap's wave reader (lexema-tap-p1 PLAN-PERF, speed-fix round;
-// lexema-tap-perf-reliability): the dictionary as the tap's lookups reach it,
-// with the reads they will make sent ahead, in the first D1 round trip, instead
-// of one wait after another.
+// lexema-tap-perf-reliability; lexema-tap-row-scans): the dictionary as the
+// tap's lookups reach it, with the reads they will make sent ahead, in the
+// first D1 round trip, instead of one wait after another.
 //
 // The tap still answers through `lookupBatch` and `lookup()`, unchanged
 // (src/lookup is not modified). This reader sits between them and D1 and
@@ -21,6 +21,10 @@
 //   one-word statement the lookups have sent before, for all those words in
 //   one statement (`fanOut`); and each keyed read (#393) for every record
 //   those words spell, or every word, in one statement (`keyedAhead`).
+//   Shared sets (`__words`, `__ids`, `__keys`, `__keyIds`, phrase CTEs) are
+//   materialized in `WITH` clauses, splitting headword arms onto the partial
+//   index `lookup_form_headword_by_key` and skipping `avere`/`essere` keys on
+//   embedded-form arms so auxiliary rows are never scanned.
 //
 // Which statements the lookups send is learned from the statements they sent
 // in this isolate before (the SQL lookup() and lookupBatch() choose depends on
@@ -29,6 +33,7 @@
 // literals, keys as one JSON array (`json_each`), so no statement binds more
 // than the lookups' own; no LIKE pattern is added.
 
+import { AUXILIARIES } from "../italian/phrase.js";
 import {
   BATCH_ARCHIVE_LEMMA_LINK_SQL,
   BATCH_LEMMA_LINK_SQL,
@@ -136,6 +141,7 @@ let aheadBroken = false;
 let aheadPausedUntil = 0;
 
 const literal = (value: string): string => "'" + value.replace(/'/g, "''") + "'";
+const auxKeys = "(" + [...AUXILIARIES].map(literal).join(", ") + ")";
 const statementKey = (sql: string, params: readonly SqlValue[]): string => sql + "\u0000" + JSON.stringify(params);
 
 function tokenOf(value: SqlValue, releaseId: string): Token {
@@ -197,6 +203,25 @@ function windowLeadingPairs(windows: readonly string[]): [string, string][] {
   return pairs;
 }
 
+/** Consecutive word pairs `(w_i, w_{i+1})` in `windows`, for gating read-ahead past-participle lookups. */
+function windowAdjacentPairs(windows: readonly string[]): [string, string][] {
+  const seen = new Set<string>();
+  const pairs: [string, string][] = [];
+  for (const window of windows) {
+    const parts = window.split(" ").filter((word) => word !== "");
+    for (let i = 0; i + 1 < parts.length; i++) {
+      const a = parts[i];
+      const b = parts[i + 1];
+      const key = a + "\u0000" + b;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pairs.push([a, b]);
+      }
+    }
+  }
+  return pairs;
+}
+
 /** Whether the rows read ahead answer a key: every row a read gives that key is among them. */
 type Covered = (key: SqlValue) => boolean;
 
@@ -238,10 +263,11 @@ export function waveReader(
     const multiWordWindows = uniqueWords.filter((word) => word.includes(" "));
     const allKeys = [...new Set([...words, ...keys, ...keys.flatMap((key) => key.split(" "))])];
 
-    // Exclude auxiliary-role embedded forms (#109) so tapping forms of avere/essere
-    // does not pull thousands of unrelated verb records into idsSql/keyIds.
+    // Exclude auxiliary-role embedded forms (#109) on embedded-form arms, and skip
+    // avere/essere keys altogether on embedded-form arms so SQLite never scans their
+    // 5,267 / 309 auxiliary rows. Headword arms plan on lookup_form_headword_by_key.
     const notAuxiliary =
-      " AND NOT (lf.origin = 'embedded-form' AND EXISTS (SELECT 1 FROM grammar_claim g WHERE g.record_id = lf.record_id AND g.scope = 'form' AND g.scope_index = lf.form_index AND g.status = 'stated' AND g.dimension = 'form-role' AND g.value = 'auxiliary'))";
+      " AND NOT EXISTS (SELECT 1 FROM grammar_claim g WHERE g.record_id = lf.record_id AND g.scope = 'form' AND g.scope_index = lf.form_index AND g.status = 'stated' AND g.dimension = 'form-role' AND g.value = 'auxiliary')";
     // When the tapped word starts a 2-word window (e.g. auxiliary + participle "sono andata"),
     // also expand its immediate right neighbor's form_of_edge targets so compound-tense lemmas
     // (like "andare") are covered in round 1 without pulling all 308/5,246 auxiliary-role verbs.
@@ -251,65 +277,109 @@ export function waveReader(
       .filter((parts) => parts.length === 2 && parts[0] === tappedKey && parts[1] !== "")
       .map((parts) => parts[1]);
     const edgeSeedJson = literal(JSON.stringify([...new Set([...uniqueWords, ...rightNeighbors])]));
-    // The words the tap looks up: the tapped word, its spans, and the lemmas their records name.
-    const wordsSql =
-      "SELECT value AS w FROM json_each(" + json + ") UNION SELECT e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id" +
-      " WHERE lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + edgeSeedJson + ")) AND e.target_word_key IS NOT NULL" + notAuxiliary;
-    const idsSql = "SELECT DISTINCT lf.record_id AS id FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM (" + wordsSql + "))" + notAuxiliary;
-    const wordList = "(SELECT json_group_array(w) FROM (" + wordsSql + "))";
     const keysJson = literal(JSON.stringify(allKeys));
-    const keyList = "(SELECT json_group_array(w) FROM (SELECT value AS w FROM json_each(" + keysJson + ") UNION SELECT w FROM (" + wordsSql + ")))";
-    const keyIds = "SELECT DISTINCT lf.record_id AS id FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + keysJson + "))" + notAuxiliary;
-    const idList = "(SELECT json_group_array(id) FROM (" + idsSql + "))";
+
+    // Shared materialized CTEs (Option P: shared per statement; each wrapped in SELECT * FROM (WITH ...)).
+    const wordsCte =
+      "__words(value) AS MATERIALIZED (" +
+      "SELECT value FROM json_each(" + json + ")" +
+      " UNION SELECT e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'headword' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + edgeSeedJson + ")) AND e.target_word_key IS NOT NULL" +
+      " UNION SELECT e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + edgeSeedJson + ") WHERE value NOT IN " + auxKeys + ") AND e.target_word_key IS NOT NULL" + notAuxiliary +
+      ")";
+    const idsCte =
+      "__ids(value) AS MATERIALIZED (" +
+      "SELECT lf.record_id FROM lookup_form lf WHERE lf.origin = 'headword' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM __words)" +
+      " UNION SELECT lf.record_id FROM lookup_form lf WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM __words WHERE value NOT IN " + auxKeys + ")" + notAuxiliary +
+      ")";
+    const keysCte =
+      "__keys(value) AS MATERIALIZED (" +
+      "SELECT value FROM json_each(" + keysJson + ")" +
+      " UNION SELECT value FROM __words" +
+      ")";
+    const keyIdsCte =
+      "__keyIds(value) AS MATERIALIZED (" +
+      "SELECT lf.record_id FROM lookup_form lf WHERE lf.origin = 'headword' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + keysJson + "))" +
+      " UNION SELECT lf.record_id FROM lookup_form lf WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT value FROM json_each(" + keysJson + ") WHERE value NOT IN " + auxKeys + ")" + notAuxiliary +
+      ")";
+    const proverbsCte =
+      "__proverbs(k) AS MATERIALIZED (" +
+      "SELECT DISTINCT lower(replace(replace(CASE WHEN substr(x, 1, 1) = '(' AND substr(x, -1, 1) = ')' THEN trim(substr(x, 2, length(x) - 2)) ELSE x END, '’', ''''), '‘', '''')) AS k" +
+      " FROM (SELECT trim(ltrim(trim(json_extract(p.value, '$.word')), '.…')) AS x FROM source_record_json j, json_each(j.raw_json, '$.proverbs') p WHERE j.record_id IN (SELECT value FROM __ids) AND json_type(p.value, '$.word') = 'text') WHERE x <> ''" +
+      ")";
 
     // Multi-word headwords (it-phrase/v1), strictly scoped to `multiWordWindows`
     // and bounded by two-word window-start prefixes instead of whole-sentence
     // single-word prefix scans.
     const windowWords = [...new Set(multiWordWindows.flatMap((win) => win.split(" ").filter((word) => word !== "")))];
     const firstPairs = windowLeadingPairs(multiWordWindows);
+    const adjPairs = windowAdjacentPairs(multiWordWindows);
     const hasWindowPhrases = windowWords.length > 0 && firstPairs.length > 0;
-    const lemmasCte =
+
+    const e12Cte =
       "l0(w) AS (SELECT value FROM json_each(" + literal(JSON.stringify(windowWords)) + "))" +
-      ", edge(w, l) AS MATERIALIZED (" +
+      ", e12(w, l) AS MATERIALIZED (" +
       "SELECT w, w FROM l0" +
-      " UNION SELECT lf.surface_key, e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0) AND e.target_word_key IS NOT NULL" +
-      " UNION SELECT lf.surface_key, hw.surface_key FROM lookup_form lf JOIN lookup_form hw ON hw.record_id = lf.record_id AND hw.origin = 'headword' WHERE lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0))" +
-      ", l2(w) AS MATERIALIZED (SELECT DISTINCT l FROM edge)";
-    const prefixesCte =
-      lemmasCte +
+      " UNION SELECT lf.surface_key, e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'headword' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0) AND e.target_word_key IS NOT NULL" +
+      " UNION SELECT lf.surface_key, e.target_word_key FROM lookup_form lf JOIN form_of_edge e ON e.record_id = lf.record_id WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0 WHERE w NOT IN " + auxKeys + ") AND e.target_word_key IS NOT NULL" + notAuxiliary +
+      ")";
+    const pclCte =
+      e12Cte +
+      ", adj(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(" + literal(JSON.stringify(adjPairs)) + "))" +
+      ", pc(w) AS MATERIALIZED (SELECT DISTINCT adj.b FROM adj JOIN e12 ON e12.w = adj.a WHERE e12.l IN " + auxKeys + ")" +
+      ", pcl(value) AS MATERIALIZED (SELECT DISTINCT e12.l FROM pc JOIN e12 ON e12.w = pc.w)";
+    const edgeAndPrefixesCte =
+      ", edge(w, l) AS MATERIALIZED (" +
+      "SELECT w, l FROM e12" +
+      " UNION SELECT lf.surface_key, hw.surface_key FROM lookup_form lf JOIN lookup_form hw ON hw.record_id = lf.record_id AND hw.origin = 'headword' WHERE lf.origin = 'embedded-form' AND lf.release_id IN (" + served + ") AND lf.surface_key IN (SELECT w FROM l0 WHERE w NOT IN " + auxKeys + ")" + notAuxiliary +
+      ")" +
+      ", l2(w) AS MATERIALIZED (SELECT DISTINCT l FROM edge)" +
       ", p0(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(" + literal(JSON.stringify(firstPairs)) + "))" +
       ", p2(prefix) AS MATERIALIZED (SELECT DISTINCT e1.l || ' ' || e2.l FROM p0 JOIN edge e1 ON e1.w = p0.a JOIN edge e2 ON e2.w = p0.b)";
-    const lemmasSql = "WITH " + lemmasCte + " SELECT w FROM l2";
-    const prefixesSql = "WITH " + prefixesCte + " SELECT prefix FROM p2";
-    const windowHeadwordsSql =
-      "WITH RECURSIVE " + prefixesCte +
+    const headwordsCte =
+      e12Cte +
+      edgeAndPrefixesCte +
       ", cand(k) AS MATERIALIZED (SELECT DISTINCT lf.surface_key FROM p2 JOIN lookup_form lf ON lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key >= p2.prefix AND lf.surface_key < p2.prefix || '!')" +
       ", split(k, rest, ok) AS (SELECT k, k || ' ', 1 FROM cand UNION ALL SELECT k, substr(rest, instr(rest, ' ') + 1), ok AND substr(rest, 1, instr(rest, ' ') - 1) IN (SELECT w FROM l2) FROM split WHERE rest <> '')" +
-      ", h(k) AS (SELECT k FROM split WHERE rest = '' GROUP BY k HAVING min(ok) = 1 UNION SELECT lf.surface_key FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key IN (SELECT w FROM l2))" +
-      " SELECT k FROM h";
-    // Decoupled proverbs[] expressions over idsSql only (no headwords CTE).
-    const proverbsSql =
-      "SELECT DISTINCT lower(replace(replace(CASE WHEN substr(x, 1, 1) = '(' AND substr(x, -1, 1) = ')' THEN trim(substr(x, 2, length(x) - 2)) ELSE x END, '’', ''''), '‘', '''')) AS k FROM (SELECT trim(ltrim(trim(json_extract(p.value, '$.word')), '.…')) AS x FROM source_record_json j, json_each(j.raw_json, '$.proverbs') p WHERE j.record_id IN (SELECT id FROM (" + idsSql + ")) AND json_type(p.value, '$.word') = 'text') WHERE x <> ''";
+      ", h(value) AS (SELECT k FROM split WHERE rest = '' GROUP BY k HAVING min(ok) = 1 UNION SELECT lf.surface_key FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key IN (SELECT w FROM l2))";
 
-    let lists: Promise<{ words: Set<SqlValue>; ids: Set<SqlValue>; keyIds: Set<SqlValue>; windowPhrase: Covered; expression: Covered; lemma: Covered }> | undefined;
+    const wrapWith = (cte: string, body: string, recursive = false): DictionaryRead =>
+      ("SELECT * FROM (WITH " + (recursive ? "RECURSIVE " : "") + cte + " " + body + ")") as DictionaryRead;
+
+    let lists:
+      | Promise<{
+          words: Set<SqlValue>;
+          ids: Set<SqlValue>;
+          keyIds: Set<SqlValue>;
+          windowPhrase: Covered;
+          expression: Covered;
+          participleLemma: Covered;
+        }>
+      | undefined;
     const listsOf = () =>
       (lists ??= watch(
-        base.all<{ words: string; ids: string; keyIds: string; lemmas: string; prefixes: string; expressions: string }>(
-          ("SELECT " + keyList + " AS words, " + idList + " AS ids, (SELECT json_group_array(id) FROM (" + keyIds + ")) AS keyIds" +
-            ", " + (hasWindowPhrases ? "(SELECT json_group_array(w) FROM (SELECT * FROM (" + lemmasSql + ")))" : "'[]'") + " AS lemmas" +
-            ", " + (hasWindowPhrases ? "(SELECT json_group_array(prefix) FROM (SELECT * FROM (" + prefixesSql + ")))" : "'[]'") + " AS prefixes" +
-            ", (SELECT json_group_array(k) FROM (" + proverbsSql + ")) AS expressions") as DictionaryRead,
+        base.all<{ words: string; ids: string; keyIds: string; lemmas: string; prefixes: string; participleLemmas: string; expressions: string }>(
+          wrapWith(
+            wordsCte + ", " + idsCte + ", " + keysCte + ", " + keyIdsCte + ", " + proverbsCte + (hasWindowPhrases ? ", " + pclCte + edgeAndPrefixesCte : ""),
+            "SELECT (SELECT json_group_array(value) FROM __keys) AS words" +
+              ", (SELECT json_group_array(value) FROM __ids) AS ids" +
+              ", (SELECT json_group_array(value) FROM __keyIds) AS keyIds" +
+              ", " + (hasWindowPhrases ? "(SELECT json_group_array(w) FROM l2)" : "'[]'") + " AS lemmas" +
+              ", " + (hasWindowPhrases ? "(SELECT json_group_array(prefix) FROM p2)" : "'[]'") + " AS prefixes" +
+              ", " + (hasWindowPhrases ? "(SELECT json_group_array(value) FROM pcl)" : "'[]'") + " AS participleLemmas" +
+              ", (SELECT json_group_array(k) FROM __proverbs) AS expressions",
+          ),
           [],
         ),
       ).then(([row]) => {
         const lemmas = new Set(JSON.parse(row.lemmas) as string[]);
         const prefixes = new Set(JSON.parse(row.prefixes) as string[]);
+        const participleLemmas = new Set(JSON.parse(row.participleLemmas) as string[]);
         const expressions = new Set(JSON.parse(row.expressions) as string[]);
         return {
           words: new Set(JSON.parse(row.words) as SqlValue[]),
           ids: new Set(JSON.parse(row.ids) as SqlValue[]),
           keyIds: new Set(JSON.parse(row.keyIds) as SqlValue[]),
-          lemma: (key: SqlValue) => typeof key === "string" && lemmas.has(key),
+          participleLemma: (key: SqlValue) => typeof key === "string" && participleLemmas.has(key),
           windowPhrase: (key: SqlValue) => {
             if (typeof key !== "string" || key === "") return false;
             const parts = key.split(" ");
@@ -323,12 +393,13 @@ export function waveReader(
     for (const one of learned.values()) {
       if (one.kind === "all" && LINK_READS.has(one.sql)) {
         // The links of every record the batch's keys spell; `linksOf` asks for those it found.
-        const sql = withRelease(one.sql.replace(/\?1(?!\d)/g, "(SELECT json_group_array(id) FROM (" + keyIds + "))").replace(/\?3(?!\d)/g, "'[]'"), ["other", "release", "other"], 1, releaseId, (index) =>
+        if (!one.sql.includes("json_each(?1)")) continue;
+        const body = withRelease(one.sql.split("json_each(?1)").join("__keyIds").replace(/\?3(?!\d)/g, "'[]'"), ["other", "release", "other"], 1, releaseId, (index) =>
           index === 2 ? undefined : "",
         );
-        if (sql === undefined) continue;
+        if (body === undefined) continue;
         wroteAhead = true;
-        const rows = watch(base.all<{ record_id: SqlValue }>(sql as DictionaryRead, []));
+        const rows = watch(base.all<{ record_id: SqlValue }>(wrapWith(keyIdsCte, body), []));
         listed.set(
           "links\u0000" + one.sql,
           Promise.all([rows, listsOf()]).then(
@@ -342,21 +413,20 @@ export function waveReader(
         const ofHeadwordSpelling = one.sql === HEADWORD_SPELLING_SQL;
         const ofPhrases = ofHeadwordSpelling || ofParticiples;
         if (ofPhrases && !hasWindowPhrases) continue;
-        // The phrase keys as rows, not one JSON value: SQLite reads a subquery inside json_each() again for every row.
-        const phraseRows = ofParticiples
-          ? "(SELECT w FROM (SELECT * FROM (" + lemmasSql + ")))"
-          : "(SELECT k FROM (SELECT * FROM (" + windowHeadwordsSql + ")))";
-        const placeholder = "(SELECT value FROM json_each(?" + (listAt + 1) + "))";
-        const sql = withRelease(ofPhrases ? one.sql.split(placeholder).join(phraseRows) : one.sql, one.params, 1, releaseId, (index) =>
-          index === listAt + 1 ? (ofPhrases ? "" : keyList) : undefined,
+        const listPlaceholder = "json_each(?" + (listAt + 1) + ")";
+        if (!one.sql.includes(listPlaceholder)) continue;
+        const cteTable = ofParticiples ? "pcl" : ofHeadwordSpelling ? "h" : "__keys";
+        const body = withRelease(one.sql.split(listPlaceholder).join(cteTable), one.params, 1, releaseId, (index) =>
+          index === listAt + 1 ? "" : undefined,
         );
-        if (sql === undefined) continue;
+        if (body === undefined) continue;
+        const cte = ofParticiples ? pclCte : ofHeadwordSpelling ? headwordsCte : wordsCte + ", " + keysCte;
         wroteAhead = true;
-        const rows = watch(base.all<unknown>(sql as DictionaryRead, []));
+        const rows = watch(base.all<unknown>(wrapWith(cte, body, ofHeadwordSpelling), []));
         listed.set(
           one.sql,
           Promise.all([rows, listsOf()]).then(
-            ([answered, known]) => ({ covered: ofParticiples ? known.lemma : ofHeadwordSpelling ? known.windowPhrase : (key: SqlValue) => known.words.has(key), rows: answered }),
+            ([answered, known]) => ({ covered: ofParticiples ? known.participleLemma : ofHeadwordSpelling ? known.windowPhrase : (key: SqlValue) => known.words.has(key), rows: answered }),
             () => undefined,
           ),
         );
@@ -365,7 +435,10 @@ export function waveReader(
         if (one.columns === undefined || wordAt < 0 || one.params.filter((token) => token === "word").length !== 1) continue;
         const inner = withRelease(one.sql, one.params, 1, releaseId, (index) => (index === wordAt + 1 ? "__w.value" : undefined));
         if (inner === undefined) continue;
-        const sql = ("SELECT __w.value AS __key, (SELECT json_group_array(json_array(" + one.columns.map(column).join(", ") + ")) FROM (" + inner + ") AS __x) AS __rows FROM json_each(" + wordList + ") AS __w") as DictionaryRead;
+        const sql = wrapWith(
+          wordsCte,
+          "SELECT __w.value AS __key, (SELECT json_group_array(json_array(" + one.columns.map(column).join(", ") + ")) FROM (" + inner + ") AS __x) AS __rows FROM __words AS __w",
+        );
         const columns = one.columns;
         const rows = watch(base.all<{ __key: string; __rows: string }>(sql, [])).then(
           (answered) => new Map(answered.map((row) => [row.__key, (JSON.parse(row.__rows) as SqlValue[][]).map((values) => Object.fromEntries(columns.map((name, at) => [name, values[at]])))] as const)),
@@ -390,16 +463,17 @@ export function waveReader(
       } else {
         if (one.keys === undefined || one.sql.split("json_each(?1)").length < 2) continue;
         const ofExpressions = one.sql === HEADWORD_KEY_SQL;
-        const list = one.keys === "id" ? idList : keyList;
+        const cteTable = one.keys === "id" ? "__ids" : "__keys";
         // HEADWORD_KEY_SQL's rows for a key are the key when it heads a served record; read here
-        // with proverbsSql driving the join (no headwords CTE).
-        const sql = ofExpressions
-          ? "SELECT DISTINCT lf.surface_key AS set_key FROM (" + proverbsSql + ") AS k CROSS JOIN lookup_form lf ON lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key = k.k"
-          : withRelease(one.sql.split("json_each(?1)").join("json_each(" + list + ")"), one.params, 2, releaseId, () => undefined);
-        if (sql === undefined || /\?1(?!\d)/.test(sql)) continue;
+        // with __proverbs driving the join (no headwords CTE).
+        const body = ofExpressions
+          ? "SELECT DISTINCT lf.surface_key AS set_key FROM __proverbs AS k CROSS JOIN lookup_form lf ON lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key = k.k"
+          : withRelease(one.sql.split("json_each(?1)").join(cteTable), one.params, 2, releaseId, () => undefined);
+        if (body === undefined || /\?1(?!\d)/.test(body)) continue;
+        const cte = ofExpressions ? wordsCte + ", " + idsCte + ", " + proverbsCte : one.keys === "id" ? wordsCte + ", " + idsCte : wordsCte + ", " + keysCte;
         wroteAhead = true;
         const ofKeys = one.keys;
-        const rows = watch(base.all<{ set_key: SqlValue }>(sql as DictionaryRead, []));
+        const rows = watch(base.all<{ set_key: SqlValue }>(wrapWith(cte, body), []));
         const entry = Promise.all([rows, listsOf()]).then(
           ([answered, known]) => {
             const byKey = new Map<SqlValue, unknown[]>();
