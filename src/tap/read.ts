@@ -17,15 +17,20 @@
 //   are read again beside, in the same round trip. If D1 answers differently,
 //   or any read fails, the tap is answered again without this reader.
 // - Ahead, in the first round trip, for the tapped word, matching spans around
-//   it and every lemma those words' records name (`form_of_edge`): each
-//   one-word statement the lookups have sent before, for all those words in
-//   one statement (`fanOut`); each keyed read (#393) and list read in its own
-//   statement with materialized shared CTEs (Option P). Headword arms plan on
-//   the partial index `lookup_form_headword_by_key`, embedded-form arms skip
-//   `avere`/`essere` keys while keeping the auxiliary `NOT EXISTS` guard, and
-//   read-ahead `PAST_PARTICIPLES_SQL` is gated on auxiliary-preceded participle
-//   candidates (`adj`/`pc`/`pcl`). Keeping each read in its own statement
-//   keeps per-statement SELECT depth well below Cloudflare D1's compile limits.
+//   it and every lemma those words' records name (`form_of_edge`): read-ahead
+//   statements are packed as JSON columns into dependency-grouped CTE
+//   statements in the same D1 batch (Option G2):
+//     * G-ids: `__words`, `__ids`, `__keyIds`, `__proverbs`; id-keyed reads,
+//       link reads, expression headword reads, and id/expression lists.
+//     * G-words: `__words`, `__keys`; word-keyed reads, word list reads,
+//       one-word fan-out reads, and the word list.
+//     * G-phrase (when multi-word windows exist): `l0`..`h` phrase CTEs;
+//       `PAST_PARTICIPLES_SQL`, `HEADWORD_SPELLING_SQL`, and phrase lists.
+//   Headword arms plan on the partial index `lookup_form_headword_by_key` and
+//   embedded-form arms skip `avere`/`essere` keys while keeping the auxiliary
+//   `NOT EXISTS` guard. Any statement whose columns are unknown or that would
+//   push a group past `MAX_GROUP_SQL_BYTES` (90 KB) or `MAX_GROUP_SELECTS` (80)
+//   falls back to its own per-statement CTE read (Option P).
 //
 // Which statements the lookups send is learned from the statements they sent
 // in this isolate before (the SQL lookup() and lookupBatch() choose depends on
@@ -51,8 +56,11 @@ const LINK_READS: ReadonlySet<string> = new Set([BATCH_LEMMA_LINK_SQL, BATCH_ARC
 /** How long to pause read-ahead after a transient D1 error before automatically resuming. */
 export const TRANSIENT_COOLDOWN_MS = 5_000;
 
-/** Soft SQL byte budget per read-ahead statement (D1 hard limit is 100 KB). */
-export const MAX_STATEMENT_SQL_BYTES = 90_000;
+/** Soft SQL byte budget per grouped read-ahead statement (D1 hard limit is 100 KB). */
+export const MAX_GROUP_SQL_BYTES = 50_000;
+
+/** Soft SELECT-clause budget per grouped statement (stays below SQLite's nested-subquery limit). */
+export const MAX_GROUP_SELECTS = 45;
 
 const PERMANENT_SQL_ERROR =
   /SQLITE_ERROR|no such table|no such column|syntax error|ambiguous column|misuse of aggregate|too many SQL variables|wrong number of arguments|nested too deep/i;
@@ -92,7 +100,7 @@ interface Learned {
   params: Token[];
   /** keyed reads: what their keys are. */
   keys?: "id" | "word";
-  /** one-word reads: the columns of a row, in order. */
+  /** result columns of a row, in order, when verified against `columnsOf(sql)`. */
   columns?: string[];
   /** list reads: the column that names which element of the list a row answers. */
   listColumn?: string;
@@ -147,6 +155,7 @@ let aheadPausedUntil = 0;
 const literal = (value: string): string => "'" + value.replace(/'/g, "''") + "'";
 const auxKeys = "(" + [...AUXILIARIES].map(literal).join(", ") + ")";
 const statementKey = (sql: string, params: readonly SqlValue[]): string => sql + "\u0000" + JSON.stringify(params);
+const countSelects = (sql: string): number => (sql.match(/\bSELECT\b/gi) ?? []).length;
 
 function tokenOf(value: SqlValue, releaseId: string): Token {
   if (value === releaseId) return "release";
@@ -176,6 +185,12 @@ const column = (name: string): string => {
   const ref = "__x." + '"' + name.replace(/"/g, '""') + '"';
   return "CASE WHEN typeof(" + ref + ") = 'text' THEN " + ref + " || '' ELSE " + ref + " END";
 };
+
+const packRows = (body: string, columns: readonly string[]): string =>
+  "(SELECT json_group_array(json_array(" + columns.map(column).join(", ") + ")) FROM (" + body + ") AS __x)";
+
+const unpackRows = <T>(encoded: string, columns: readonly string[]): T[] =>
+  (JSON.parse(encoded) as SqlValue[][]).map((values) => Object.fromEntries(columns.map((name, at) => [name, values[at]])) as T);
 
 /**
  * Leading word pairs `(w_i, w_j)` that can form the first two lemma slots of
@@ -235,6 +250,15 @@ export interface WaveReader {
   settled(): Promise<boolean>;
 }
 
+interface PackedItem {
+  col: string;
+  expr: string;
+  isHeadwordSpelling?: boolean;
+  onRow: (row: Record<string, string>) => void;
+  onError: (failure: unknown) => void;
+  fallback: () => void;
+}
+
 /**
  * The reader for one tap. `words` are the keys the tap looks up as words:
  * the tapped word and every span around it.
@@ -283,7 +307,7 @@ export function waveReader(
     const edgeSeedJson = literal(JSON.stringify([...new Set([...uniqueWords, ...rightNeighbors])]));
     const keysJson = literal(JSON.stringify(allKeys));
 
-    // Shared materialized CTEs (Option P: shared per statement; each wrapped in SELECT * FROM (WITH ...)).
+    // Shared materialized CTEs.
     const wordsCte =
       "__words(value) AS MATERIALIZED (" +
       "SELECT value FROM json_each(" + json + ")" +
@@ -336,73 +360,58 @@ export function waveReader(
       ", l2(w) AS MATERIALIZED (SELECT DISTINCT l FROM edge)" +
       ", p0(a, b) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(" + literal(JSON.stringify(firstPairs)) + "))" +
       ", p2(prefix) AS MATERIALIZED (SELECT DISTINCT e1.l || ' ' || e2.l FROM p0 JOIN edge e1 ON e1.w = p0.a JOIN edge e2 ON e2.w = p0.b)";
-    const headwordsCte =
-      edgeCte +
-      prefixesTailCte +
+    const headwordsTailCte =
       ", cand(k) AS MATERIALIZED (SELECT DISTINCT lf.surface_key FROM (" + served + ") sr CROSS JOIN p2 CROSS JOIN lookup_form lf ON lf.release_id = sr.release_id AND lf.origin = 'headword' AND lf.surface_key >= p2.prefix AND lf.surface_key < p2.prefix || '!')" +
       ", split(k, rest, ok) AS (SELECT k, k || ' ', 1 FROM cand UNION ALL SELECT k, substr(rest, instr(rest, ' ') + 1), ok AND substr(rest, 1, instr(rest, ' ') - 1) IN (SELECT w FROM l2) FROM split WHERE rest <> '')" +
       ", h(value) AS (SELECT k FROM split WHERE rest = '' GROUP BY k HAVING min(ok) = 1 UNION SELECT lf.surface_key FROM lookup_form lf WHERE lf.release_id IN (" + served + ") AND lf.origin = 'headword' AND lf.surface_key IN (SELECT w FROM l2))";
+    const headwordsCte = edgeCte + prefixesTailCte + headwordsTailCte;
 
     const wrapWith = (cte: string, body: string, recursive = false): DictionaryRead =>
       ("SELECT * FROM (WITH " + (recursive ? "RECURSIVE " : "") + cte + " " + body + ")") as DictionaryRead;
 
-    let lists:
-      | Promise<{
-          words: Set<SqlValue>;
-          ids: Set<SqlValue>;
-          keyIds: Set<SqlValue>;
-          windowPhrase: Covered;
-          expression: Covered;
-          participleLemma: Covered;
-        }>
-      | undefined;
-    // Keep id/word lists and phrase lists in two small statements so neither approaches D1's SELECT-nesting ceiling.
-    const listsOf = () =>
-      (lists ??= Promise.all([
-        watch(
-          base.all<{ words: string; ids: string; keyIds: string; expressions: string }>(
-            wrapWith(
-              wordsCte + ", " + idsCte + ", " + keysCte + ", " + keyIdsCte + ", " + proverbsCte,
-              "SELECT (SELECT json_group_array(value) FROM __keys) AS words" +
-                ", (SELECT json_group_array(value) FROM __ids) AS ids" +
-                ", (SELECT json_group_array(value) FROM __keyIds) AS keyIds" +
-                ", (SELECT json_group_array(k) FROM __proverbs) AS expressions",
-            ),
-            [],
-          ),
-        ),
-        hasWindowPhrases
-          ? watch(
-              base.all<{ lemmas: string; prefixes: string; participleLemmas: string }>(
-                wrapWith(
-                  edgeCte + pclTailCte + prefixesTailCte,
-                  "SELECT (SELECT json_group_array(w) FROM l2) AS lemmas" +
-                    ", (SELECT json_group_array(prefix) FROM p2) AS prefixes" +
-                    ", (SELECT json_group_array(value) FROM pcl) AS participleLemmas",
-                ),
-                [],
-              ),
-            )
-          : Promise.resolve([{ lemmas: "[]", prefixes: "[]", participleLemmas: "[]" }]),
-      ]).then(([[row], [phraseRow]]) => {
-        const lemmas = new Set(JSON.parse(phraseRow.lemmas) as string[]);
-        const prefixes = new Set(JSON.parse(phraseRow.prefixes) as string[]);
-        const participleLemmas = new Set(JSON.parse(phraseRow.participleLemmas) as string[]);
-        const expressions = new Set(JSON.parse(row.expressions) as string[]);
-        return {
-          words: new Set(JSON.parse(row.words) as SqlValue[]),
-          ids: new Set(JSON.parse(row.ids) as SqlValue[]),
-          keyIds: new Set(JSON.parse(row.keyIds) as SqlValue[]),
-          participleLemma: (key: SqlValue) => typeof key === "string" && participleLemmas.has(key),
-          windowPhrase: (key: SqlValue) => {
-            if (typeof key !== "string" || key === "") return false;
-            const parts = key.split(" ");
-            if (parts.length === 1) return lemmas.has(parts[0]);
-            return prefixes.has(parts[0] + " " + parts[1]) && parts.every((word) => word !== "" && lemmas.has(word));
-          },
-          expression: (key: SqlValue) => typeof key === "string" && expressions.has(key),
-        };
-      }));
+    const defer = <T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } => {
+      let resolve!: (v: T) => void;
+      let reject!: (e: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      promise.catch(() => undefined);
+      return { promise, resolve, reject };
+    };
+
+    const gIdsRow = defer<Record<string, string>>();
+    const gWordsRow = defer<Record<string, string>>();
+    const gPhraseRow = defer<Record<string, string>>();
+
+    const gIdsItems: PackedItem[] = [];
+    const gWordsItems: PackedItem[] = [];
+    const gPhraseItems: PackedItem[] = [];
+    const standaloneFallbacks: (() => void)[] = [];
+    let colSeq = 0;
+    const nextCol = (): string => "r" + String(++colSeq);
+
+    let needLists = false;
+    const listsPromise = Promise.all([gIdsRow.promise, gWordsRow.promise, gPhraseRow.promise]).then(([idRow, wordRow, phraseRow]) => {
+      const lemmas = new Set(JSON.parse(phraseRow.lemmas ?? "[]") as string[]);
+      const prefixes = new Set(JSON.parse(phraseRow.prefixes ?? "[]") as string[]);
+      const participleLemmas = new Set(JSON.parse(phraseRow.participleLemmas ?? "[]") as string[]);
+      const expressions = new Set(JSON.parse(idRow.expressions ?? "[]") as string[]);
+      return {
+        words: new Set(JSON.parse(wordRow.words ?? "[]") as SqlValue[]),
+        ids: new Set(JSON.parse(idRow.ids ?? "[]") as SqlValue[]),
+        keyIds: new Set(JSON.parse(idRow.keyIds ?? "[]") as SqlValue[]),
+        participleLemma: (key: SqlValue) => typeof key === "string" && participleLemmas.has(key),
+        windowPhrase: (key: SqlValue) => {
+          if (typeof key !== "string" || key === "") return false;
+          const parts = key.split(" ");
+          if (parts.length === 1) return lemmas.has(parts[0]);
+          return prefixes.has(parts[0] + " " + parts[1]) && parts.every((word) => word !== "" && lemmas.has(word));
+        },
+        expression: (key: SqlValue) => typeof key === "string" && expressions.has(key),
+      };
+    });
+    listsPromise.catch(() => undefined);
 
     for (const one of learned.values()) {
       if (one.kind === "all" && LINK_READS.has(one.sql)) {
@@ -412,17 +421,32 @@ export function waveReader(
           index === 2 ? undefined : "",
         );
         if (body === undefined) continue;
-        const sql = wrapWith(keyIdsCte, body);
-        if (sql.length > MAX_STATEMENT_SQL_BYTES) continue;
         wroteAhead = true;
-        const rows = watch(base.all<{ record_id: SqlValue }>(sql, []));
+        needLists = true;
+        const slot = defer<{ record_id: SqlValue }[]>();
         listed.set(
           "links\u0000" + one.sql,
-          Promise.all([rows, listsOf()]).then(
+          Promise.all([slot.promise, listsPromise]).then(
             ([answered, known]) => ({ covered: (key: SqlValue) => known.keyIds.has(key), rows: answered }),
             () => undefined,
           ),
         );
+        const fallback = () => {
+          watch(base.all<{ record_id: SqlValue }>(wrapWith(keyIdsCte, body), [])).then(slot.resolve, slot.reject);
+        };
+        if (one.columns !== undefined) {
+          const cols = one.columns;
+          const col = nextCol();
+          gIdsItems.push({
+            col,
+            expr: packRows(body, cols),
+            onRow: (row) => slot.resolve(unpackRows<{ record_id: SqlValue }>(row[col], cols)),
+            onError: slot.reject,
+            fallback,
+          });
+        } else {
+          standaloneFallbacks.push(fallback);
+        }
       } else if (one.kind === "all" && one.listColumn !== undefined && one.params.filter((token) => token === "list").length === 1) {
         const listAt = one.params.indexOf("list");
         const ofParticiples = one.sql === PAST_PARTICIPLES_SQL;
@@ -436,41 +460,51 @@ export function waveReader(
           index === listAt + 1 ? "" : undefined,
         );
         if (body === undefined) continue;
-        const cte = ofParticiples ? pclCte : ofHeadwordSpelling ? headwordsCte : wordsCte + ", " + keysCte;
-        const sql = wrapWith(cte, body, ofHeadwordSpelling);
-        if (sql.length > MAX_STATEMENT_SQL_BYTES) continue;
         wroteAhead = true;
-        const rows = watch(base.all<unknown>(sql, []));
+        needLists = true;
+        const slot = defer<unknown[]>();
         listed.set(
           one.sql,
-          Promise.all([rows, listsOf()]).then(
+          Promise.all([slot.promise, listsPromise]).then(
             ([answered, known]) => ({ covered: ofParticiples ? known.participleLemma : ofHeadwordSpelling ? known.windowPhrase : (key: SqlValue) => known.words.has(key), rows: answered }),
             () => undefined,
           ),
         );
+        const cte = ofParticiples ? pclCte : ofHeadwordSpelling ? headwordsCte : wordsCte + ", " + keysCte;
+        const fallback = () => {
+          watch(base.all<unknown>(wrapWith(cte, body, ofHeadwordSpelling), [])).then(slot.resolve, slot.reject);
+        };
+        if (one.columns !== undefined) {
+          const cols = one.columns;
+          const col = nextCol();
+          const target = ofPhrases ? gPhraseItems : gWordsItems;
+          target.push({
+            col,
+            expr: packRows(body, cols),
+            isHeadwordSpelling: ofHeadwordSpelling,
+            onRow: (row) => slot.resolve(unpackRows<unknown>(row[col], cols)),
+            onError: slot.reject,
+            fallback,
+          });
+        } else {
+          standaloneFallbacks.push(fallback);
+        }
       } else if (one.kind === "all") {
         const wordAt = one.params.indexOf("word");
         if (one.columns === undefined || wordAt < 0 || one.params.filter((token) => token === "word").length !== 1) continue;
         const inner = withRelease(one.sql, one.params, 1, releaseId, (index) => (index === wordAt + 1 ? "__w.value" : undefined));
         if (inner === undefined) continue;
-        const sql = wrapWith(
-          wordsCte,
-          "SELECT __w.value AS __key, (SELECT json_group_array(json_array(" + one.columns.map(column).join(", ") + ")) FROM (" + inner + ") AS __x) AS __rows FROM __words AS __w",
-        );
-        if (sql.length > MAX_STATEMENT_SQL_BYTES) continue;
-        const columns = one.columns;
-        const rows = watch(base.all<{ __key: string; __rows: string }>(sql, [])).then(
-          (answered) => new Map(answered.map((row) => [row.__key, (JSON.parse(row.__rows) as SqlValue[][]).map((values) => Object.fromEntries(columns.map((name, at) => [name, values[at]])))] as const)),
-        );
         wroteAhead = true;
+        const columns = one.columns;
+        const slot = defer<Map<string, unknown[]>>();
         const paramsOf = (word: string): SqlValue[] => one.params.map((token) => (token === "word" ? word : token === "empty" ? "[]" : releaseId));
         // The tap's own words are known now; a lemma's once the rows come.
         for (const word of uniqueWords) {
-          const entry = rows.then((byWord) => byWord.get(word) ?? base.all(one.sql as DictionaryRead, paramsOf(word)));
+          const entry = slot.promise.then((byWord) => byWord.get(word) ?? base.all(one.sql as DictionaryRead, paramsOf(word)));
           entry.catch(() => undefined);
           exact.set(statementKey(one.sql, paramsOf(word)), entry);
         }
-        rows.then(
+        slot.promise.then(
           (byWord) => {
             for (const [word, answer] of byWord) {
               const key = statementKey(one.sql, paramsOf(word));
@@ -479,6 +513,32 @@ export function waveReader(
           },
           () => undefined,
         );
+        const fallback = () => {
+          const sql = wrapWith(
+            wordsCte,
+            "SELECT __w.value AS __key, (SELECT json_group_array(json_array(" + columns.map(column).join(", ") + ")) FROM (" + inner + ") AS __x) AS __rows FROM __words AS __w",
+          );
+          watch(base.all<{ __key: string; __rows: string }>(sql, []))
+            .then((answered) => new Map(answered.map((row) => [row.__key, unpackRows<unknown>(row.__rows, columns)] as const)))
+            .then(slot.resolve, slot.reject);
+        };
+        const col = nextCol();
+        const expr =
+          "(SELECT json_group_array(json_array(__w.value || '', (SELECT json_group_array(json_array(" +
+          columns.map(column).join(", ") +
+          ")) FROM (" +
+          inner +
+          ") AS __x))) FROM __words AS __w)";
+        gWordsItems.push({
+          col,
+          expr,
+          onRow: (row) => {
+            const entries = JSON.parse(row[col]) as [string, string][];
+            slot.resolve(new Map(entries.map(([w, list]) => [w, unpackRows<unknown>(list, columns)] as const)));
+          },
+          onError: slot.reject,
+          fallback,
+        });
       } else {
         if (one.keys === undefined || one.sql.split("json_each(?1)").length < 2) continue;
         const ofExpressions = one.sql === HEADWORD_KEY_SQL;
@@ -489,13 +549,11 @@ export function waveReader(
           ? "SELECT DISTINCT lf.surface_key AS set_key FROM (" + served + ") sr CROSS JOIN __proverbs AS k CROSS JOIN lookup_form lf ON lf.release_id = sr.release_id AND lf.origin = 'headword' AND lf.surface_key = k.k"
           : withRelease(one.sql.split("json_each(?1)").join(cteTable), one.params, 2, releaseId, () => undefined);
         if (body === undefined || /\?1(?!\d)/.test(body)) continue;
-        const cte = ofExpressions ? wordsCte + ", " + idsCte + ", " + proverbsCte : one.keys === "id" ? wordsCte + ", " + idsCte : wordsCte + ", " + keysCte;
-        const sql = wrapWith(cte, body);
-        if (sql.length > MAX_STATEMENT_SQL_BYTES) continue;
         wroteAhead = true;
+        needLists = true;
         const ofKeys = one.keys;
-        const rows = watch(base.all<{ set_key: SqlValue }>(sql, []));
-        const entry = Promise.all([rows, listsOf()]).then(
+        const slot = defer<{ set_key: SqlValue }[]>();
+        const entry = Promise.all([slot.promise, listsPromise]).then(
           ([answered, known]) => {
             const byKey = new Map<SqlValue, unknown[]>();
             for (const row of answered) byKey.set(row.set_key, [...(byKey.get(row.set_key) ?? []), row]);
@@ -505,7 +563,127 @@ export function waveReader(
           () => undefined,
         );
         keyed.set(statementKey(one.sql, one.params.map((token) => (token === "empty" ? "[]" : releaseId))), entry);
+        const cte = ofExpressions ? wordsCte + ", " + idsCte + ", " + proverbsCte : ofKeys === "id" ? wordsCte + ", " + idsCte : wordsCte + ", " + keysCte;
+        const fallback = () => {
+          watch(base.all<{ set_key: SqlValue }>(wrapWith(cte, body), [])).then(slot.resolve, slot.reject);
+        };
+        const cols = ofExpressions ? ["set_key"] : one.columns;
+        if (cols !== undefined) {
+          const col = nextCol();
+          const target = ofExpressions || ofKeys === "id" ? gIdsItems : gWordsItems;
+          target.push({
+            col,
+            expr: packRows(body, cols),
+            onRow: (row) => slot.resolve(unpackRows<{ set_key: SqlValue }>(row[col], cols)),
+            onError: slot.reject,
+            fallback,
+          });
+        } else {
+          standaloneFallbacks.push(fallback);
+        }
       }
+    }
+
+    // Pack items into as few grouped CTE statements as possible while staying within
+    // MAX_GROUP_SQL_BYTES (90 KB) and MAX_GROUP_SELECTS (80). The first chunk carries
+    // the group's fixed list columns; any overflow chunks share the CTE without fixed columns.
+    const dispatchGroup = (
+      buildSql: (items: readonly PackedItem[], includeFixed: boolean) => DictionaryRead,
+      items: PackedItem[],
+      rowSlot: { resolve: (row: Record<string, string>) => void; reject: (failure: unknown) => void },
+      mustRun: boolean,
+    ): void => {
+      const remaining = items.slice();
+      const runChunk = (chunk: PackedItem[], sql: DictionaryRead, includeFixed: boolean): void => {
+        watch(base.all<Record<string, string>>(sql, [])).then(
+          ([row]) => {
+            if (includeFixed) rowSlot.resolve(row);
+            for (const item of chunk) {
+              try {
+                item.onRow(row);
+              } catch (failure) {
+                failed = true;
+                item.onError(failure);
+              }
+            }
+          },
+          (failure) => {
+            if (includeFixed) rowSlot.reject(failure);
+            for (const item of chunk) item.onError(failure);
+          },
+        );
+      };
+
+      let firstChunk = true;
+      while (remaining.length > 0 || (firstChunk && mustRun)) {
+        const includeFixed = firstChunk;
+        firstChunk = false;
+        const chunk: PackedItem[] = [];
+        for (let i = 0; i < remaining.length; ) {
+          const candidate = [...chunk, remaining[i]];
+          const sql = buildSql(candidate, includeFixed);
+          if (sql.length <= MAX_GROUP_SQL_BYTES && countSelects(sql) <= MAX_GROUP_SELECTS) {
+            chunk.push(remaining.splice(i, 1)[0]);
+          } else {
+            i++;
+          }
+        }
+        if (chunk.length === 0 && !includeFixed) {
+          // Single item exceeds group budget; fall back to P-form for it.
+          remaining.shift()!.fallback();
+          continue;
+        }
+        const sql = buildSql(chunk, includeFixed);
+        runChunk(chunk, sql, includeFixed);
+      }
+      if (firstChunk) rowSlot.resolve({});
+    };
+
+    if (wroteAhead) {
+      const gIdsFixed =
+        "(SELECT json_group_array(value) FROM __ids) AS ids" +
+        ", (SELECT json_group_array(value) FROM __keyIds) AS keyIds" +
+        ", (SELECT json_group_array(k) FROM __proverbs) AS expressions";
+      const gIdsCte = wordsCte + ", " + idsCte + ", " + keyIdsCte + ", " + proverbsCte;
+      const selectList = (fixed: string, items: readonly PackedItem[], includeFixed: boolean): string =>
+        "SELECT " + (includeFixed ? [fixed, ...items.map((item) => item.expr + " AS " + item.col)] : items.map((item) => item.expr + " AS " + item.col)).join(", ");
+
+      dispatchGroup(
+        (items, includeFixed) => wrapWith(gIdsCte, selectList(gIdsFixed, items, includeFixed)),
+        gIdsItems,
+        gIdsRow,
+        needLists,
+      );
+
+      const gWordsFixed = "(SELECT json_group_array(value) FROM __keys) AS words";
+      const gWordsCte = wordsCte + ", " + keysCte;
+      dispatchGroup(
+        (items, includeFixed) => wrapWith(gWordsCte, selectList(gWordsFixed, items, includeFixed)),
+        gWordsItems,
+        gWordsRow,
+        needLists,
+      );
+
+      if (hasWindowPhrases && (needLists || gPhraseItems.length > 0)) {
+        const gPhraseFixed =
+          "(SELECT json_group_array(w) FROM l2) AS lemmas" +
+          ", (SELECT json_group_array(prefix) FROM p2) AS prefixes" +
+          ", (SELECT json_group_array(value) FROM pcl) AS participleLemmas";
+        dispatchGroup(
+          (items, includeFixed) => {
+            const needHeadwords = items.some((item) => item.isHeadwordSpelling);
+            const cte = edgeCte + pclTailCte + prefixesTailCte + (needHeadwords ? headwordsTailCte : "");
+            return wrapWith(cte, selectList(gPhraseFixed, items, includeFixed), needHeadwords);
+          },
+          gPhraseItems,
+          gPhraseRow,
+          needLists,
+        );
+      } else {
+        gPhraseRow.resolve({ lemmas: "[]", prefixes: "[]", participleLemmas: "[]" });
+      }
+
+      for (const runFallback of standaloneFallbacks) runFallback();
     }
   }
 
@@ -580,9 +758,9 @@ export function waveReader(
       return read.then((rows) => rows.slice());
     },
     async allOfKeys<T>(read: KeyedRead, keys: readonly SqlValue[], params: readonly SqlValue[]): Promise<T[]> {
-      if (keys.length > 0) {
+      if (keys.length > 0 && !learned.has(read)) {
         const tokens = params.map((value) => tokenOf(value, releaseId));
-        learned.set(read, { kind: "keys", sql: read, params: tokens, keys: typeof keys[0] === "number" ? "id" : "word" });
+        learned.set(read, { kind: "keys", sql: read, params: tokens, keys: typeof keys[0] === "number" ? "id" : "word", columns: columnsOf(read) });
       }
       const entry = await keyed.get(statementKey(read, params));
       const missing = entry === undefined ? keys : keys.filter((key) => !entry.covered(key));
@@ -590,6 +768,13 @@ export function waveReader(
         missing.length === 0
           ? []
           : await watch(base.allOfKeys !== undefined ? base.allOfKeys<T>(read, missing, params) : base.all<T>(read, [JSON.stringify(missing), ...params]).then((rows) => rowsOfKeys<T>(rows, missing)));
+      if (keys.length > 0) {
+        const tokens = params.map((value) => tokenOf(value, releaseId));
+        const parsed = columnsOf(read);
+        const seen = fetched.length > 0 ? Object.keys(fetched[0] as object) : undefined;
+        const columns = parsed !== undefined && (seen === undefined || JSON.stringify(seen) === JSON.stringify(parsed)) ? parsed : undefined;
+        learned.set(read, { kind: "keys", sql: read, params: tokens, keys: typeof keys[0] === "number" ? "id" : "word", columns });
+      }
       const byKey = new Map<SqlValue, T[]>();
       for (const row of fetched as (T & { set_key: SqlValue })[]) byKey.set(row.set_key, [...(byKey.get(row.set_key) ?? []), row]);
       return keys.flatMap((key) => (entry !== undefined && entry.covered(key) ? ((entry.byKey.get(key) ?? []) as T[]) : (byKey.get(key) ?? [])));

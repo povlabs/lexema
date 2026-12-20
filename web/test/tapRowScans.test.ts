@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { seedSql } from "../../src/import/seedSql.js";
 import { fromD1, type D1Like, type D1StatementLike, type SqlValue } from "../../src/lookup/database.js";
-import { forgetLearnedReads, MAX_STATEMENT_SQL_BYTES } from "../../src/tap/read.js";
+import { forgetLearnedReads, MAX_GROUP_SELECTS, MAX_GROUP_SQL_BYTES } from "../../src/tap/read.js";
 import { Passage } from "../../src/tap/sentence.js";
 import { answerTap } from "@/worker/api/tapAnswer.ts";
 import { readTap } from "@/worker/api/tapRequest.ts";
@@ -271,7 +271,7 @@ test("avere/essere expansion is bounded and participle-candidate gate matches au
   }
 });
 
-test("D1 limits & materialized CTEs: <= 90 KB, <= 50 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
+test("D1 limits & G2-Safe packing: <= 50 KB, <= 45 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
   await warmIsolate();
 
   for (const sentence of AUX_SENTENCES) {
@@ -291,11 +291,11 @@ test("D1 limits & materialized CTEs: <= 90 KB, <= 50 SELECTs, <= 5 compound term
       for (const stmt of ahead) {
         const wordsDefs = (stmt.sql.match(/__words\(value\) AS MATERIALIZED/g) ?? []).length;
         assert.ok(wordsDefs <= 1, `expected at most 1 __words CTE definition per statement, got ${wordsDefs}`);
-        assert.ok(stmt.sql.length <= MAX_STATEMENT_SQL_BYTES, `statement exceeded ${MAX_STATEMENT_SQL_BYTES} B: ${stmt.sql.length}`);
+        assert.ok(stmt.sql.length <= MAX_GROUP_SQL_BYTES, `statement exceeded ${MAX_GROUP_SQL_BYTES} B: ${stmt.sql.length}`);
         const selectCount = (stmt.sql.match(/\bSELECT\b/gi) ?? []).length;
         // Live Cloudflare D1 tripped aheadBroken on G2's 80-SELECT packed CTEs (t002);
-        // PR #944 topped out at 63 SELECTs and Option P stays <= 50 (measured max 36).
-        assert.ok(selectCount <= 50, `statement exceeded D1-safe 50 SELECTs: ${selectCount}`);
+        // PR #944 topped out at 63 SELECTs, so G2-Safe enforces <= 45 SELECTs (measured max 44).
+        assert.ok(selectCount <= MAX_GROUP_SELECTS, `statement exceeded D1-safe ${MAX_GROUP_SELECTS} SELECTs: ${selectCount}`);
         const compound = maxCompoundTerms(stmt.sql);
         assert.ok(compound <= 5, `compound query exceeded D1 limit of 5 terms: ${compound}`);
       }
