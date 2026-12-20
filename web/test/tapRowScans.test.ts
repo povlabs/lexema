@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { seedSql } from "../../src/import/seedSql.js";
 import { fromD1, type D1Like, type D1StatementLike, type SqlValue } from "../../src/lookup/database.js";
-import { forgetLearnedReads, MAX_GROUP_SELECTS, MAX_GROUP_SQL_BYTES } from "../../src/tap/read.js";
+import { aliasSelect, expandAliasedRow, forgetLearnedReads, MAX_STATEMENT_SQL_BYTES, shortAlias } from "../../src/tap/read.js";
 import { Passage } from "../../src/tap/sentence.js";
 import { answerTap } from "@/worker/api/tapAnswer.ts";
 import { readTap } from "@/worker/api/tapRequest.ts";
@@ -158,7 +158,7 @@ test("read-ahead plans use lookup_form_headword_by_key with no lookup_form/form_
     const { answer } = await answerTap(reading.request, { db, releaseId: RELEASE, clock: () => 0 });
     assert.ok(answer.status === 200 || answer.status === 404, `unexpected status ${answer.status} for "${sentence}"`);
 
-    const ahead = captured.filter((c) => c.sql.startsWith("SELECT * FROM (WITH "));
+    const ahead = captured.filter((c) => c.sql.includes(" FROM (WITH "));
     assert.ok(ahead.length > 0, `expected read-ahead statements for "${sentence}"`);
 
     let sawHeadwordPartialIndex = false;
@@ -189,7 +189,7 @@ test("every embedded-form lookup_form driver in read-ahead CTEs excludes avere/e
   const { answer } = await answerTap(reading.request, { db, releaseId: RELEASE, clock: () => 0 });
   assert.equal(answer.status, 200);
 
-  const ahead = captured.filter((c) => c.sql.startsWith("SELECT * FROM (WITH "));
+  const ahead = captured.filter((c) => c.sql.includes(" FROM (WITH "));
   assert.ok(ahead.length > 0);
   let checkedArms = 0;
   for (const stmt of ahead) {
@@ -271,7 +271,7 @@ test("avere/essere expansion is bounded and participle-candidate gate matches au
   }
 });
 
-test("D1 limits & G2-Safe packing: <= 50 KB, <= 45 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
+test("Option P D1 limits: <= 35 KB, <= 40 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
   await warmIsolate();
 
   for (const sentence of AUX_SENTENCES) {
@@ -286,16 +286,16 @@ test("D1 limits & G2-Safe packing: <= 50 KB, <= 45 SELECTs, <= 5 compound terms,
       const { answer } = await answerTap(reading.request, { db: wave.db, releaseId: RELEASE, clock: () => 0 });
       assert.ok(answer.status === 200 || answer.status === 404, `unexpected status ${answer.status} for "${sentence}" «${word.text}»`);
 
-      const ahead = wave.captured.filter((c) => c.sql.startsWith("SELECT * FROM (WITH "));
+      const ahead = wave.captured.filter((c) => c.sql.includes(" FROM (WITH "));
       assert.ok(ahead.length > 0);
       for (const stmt of ahead) {
         const wordsDefs = (stmt.sql.match(/__words\(value\) AS MATERIALIZED/g) ?? []).length;
         assert.ok(wordsDefs <= 1, `expected at most 1 __words CTE definition per statement, got ${wordsDefs}`);
-        assert.ok(stmt.sql.length <= MAX_GROUP_SQL_BYTES, `statement exceeded ${MAX_GROUP_SQL_BYTES} B: ${stmt.sql.length}`);
+        assert.ok(stmt.sql.length <= Math.min(35_000, MAX_STATEMENT_SQL_BYTES), `statement exceeded 35 KB: ${stmt.sql.length}`);
         const selectCount = (stmt.sql.match(/\bSELECT\b/gi) ?? []).length;
-        // Live Cloudflare D1 tripped aheadBroken on G2's 80-SELECT packed CTEs (t002);
-        // PR #944 topped out at 63 SELECTs, so G2-Safe enforces <= 45 SELECTs (measured max 44).
-        assert.ok(selectCount <= MAX_GROUP_SELECTS, `statement exceeded D1-safe ${MAX_GROUP_SELECTS} SELECTs: ${selectCount}`);
+        // Option P ran 800/800 cleanly on live Cloudflare D1 (max 36 SELECTs / 30.0 KB);
+        // guard tightly at <= 40 SELECTs / <= 35 KB so no G2-style packing regresses live D1.
+        assert.ok(selectCount <= 40, `statement exceeded Option P D1-safe 40 SELECTs: ${selectCount}`);
         const compound = maxCompoundTerms(stmt.sql);
         assert.ok(compound <= 5, `compound query exceeded D1 limit of 5 terms: ${compound}`);
       }
@@ -307,4 +307,44 @@ test("D1 limits & G2-Safe packing: <= 50 KB, <= 45 SELECTs, <= 5 compound terms,
       }
     }
   }
+});
+
+test("short 1-char SQL column aliases remap cleanly and shrink read-ahead response JSON", async () => {
+  const cols = ["set_key", "scope", "scope_index", "status", "dimension", "value"];
+  assert.equal(shortAlias(0), "a");
+  assert.equal(shortAlias(25), "z");
+  assert.equal(shortAlias(26), "a0");
+  assert.equal(
+    aliasSelect(cols),
+    '"set_key" AS a, "scope" AS b, "scope_index" AS c, "status" AS d, "dimension" AS e, "value" AS f',
+  );
+  const aliased = { a: 42, b: "form", c: 3, d: "stated", e: "tense", f: null };
+  const expanded = expandAliasedRow<Record<string, unknown>>(aliased, cols);
+  assert.deepEqual(expanded, { set_key: 42, scope: "form", scope_index: 3, status: "stated", dimension: "tense", value: null });
+  assert.deepEqual(Object.keys(expanded), cols);
+
+  // Verify real waveReader statements use short aliases and reduce serialized response JSON bytes.
+  await warmIsolate();
+  const sentence = "Ho avuto paura di essere in ritardo.";
+  const reading = readTap({ sentence, offset: sentence.indexOf("avuto"), source: "it", gloss: "it" });
+  assert.ok(reading.ok);
+  const { db, captured } = capturingD1();
+  const { answer } = await answerTap(reading.request, { db, releaseId: RELEASE, clock: () => 0 });
+  assert.equal(answer.status, 200);
+
+  const aliasedAhead = captured.filter((c) => c.sql.includes(" FROM (WITH ") && !c.sql.startsWith("SELECT * FROM (WITH "));
+  assert.ok(aliasedAhead.length >= 5, `expected at least 5 short-aliased read-ahead statements, got ${aliasedAhead.length}`);
+
+  let aliasedBytes = 0;
+  let unaliasedBytes = 0;
+  for (const stmt of aliasedAhead) {
+    if (stmt.results.length === 0) continue;
+    aliasedBytes += JSON.stringify(stmt.results).length;
+    // Compare against the same statement without short aliases.
+    const unaliasedSql = "SELECT * " + stmt.sql.slice(stmt.sql.indexOf("FROM (WITH "));
+    const fullRows = sqlite.prepare(unaliasedSql).all(...(stmt.params as never[]));
+    unaliasedBytes += JSON.stringify(fullRows).length;
+  }
+  assert.ok(unaliasedBytes > 0, "expected non-empty aliased read-ahead results");
+  assert.ok(aliasedBytes < unaliasedBytes * 0.85, `expected >= 15% response JSON reduction, got ${aliasedBytes} vs ${unaliasedBytes}`);
 });
