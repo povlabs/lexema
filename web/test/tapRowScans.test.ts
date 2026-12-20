@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { seedSql } from "../../src/import/seedSql.js";
 import { fromD1, type D1Like, type D1StatementLike, type SqlValue } from "../../src/lookup/database.js";
-import { forgetLearnedReads, MAX_GROUP_SELECTS, MAX_GROUP_SQL_BYTES } from "../../src/tap/read.js";
+import { forgetLearnedReads, MAX_STATEMENT_SQL_BYTES } from "../../src/tap/read.js";
 import { Passage } from "../../src/tap/sentence.js";
 import { answerTap } from "@/worker/api/tapAnswer.ts";
 import { readTap } from "@/worker/api/tapRequest.ts";
@@ -236,7 +236,7 @@ test("avere/essere expansion is bounded and participle-candidate gate matches au
     assert.equal(answer.status, 200);
 
     const phraseStmt = captured.find((c) => c.sql.includes("AS participleLemmas"));
-    assert.ok(phraseStmt, "expected G-phrase read-ahead statement");
+    assert.ok(phraseStmt, "expected phrase-lists read-ahead statement");
     const row = phraseStmt.results[0] as { lemmas: string; participleLemmas: string };
     const lemmas = JSON.parse(row.lemmas) as string[];
     const pcl = JSON.parse(row.participleLemmas) as string[];
@@ -258,7 +258,7 @@ test("avere/essere expansion is bounded and participle-candidate gate matches au
     assert.equal(answer.status, 200);
 
     const phraseStmt = captured.find((c) => c.sql.includes("AS participleLemmas"));
-    assert.ok(phraseStmt, "expected G-phrase read-ahead statement");
+    assert.ok(phraseStmt, "expected phrase-lists read-ahead statement");
     const row = phraseStmt.results[0] as { lemmas: string; participleLemmas: string };
     const lemmas = JSON.parse(row.lemmas) as string[];
     const pcl = new Set(JSON.parse(row.participleLemmas) as string[]);
@@ -271,7 +271,7 @@ test("avere/essere expansion is bounded and participle-candidate gate matches au
   }
 });
 
-test("dedup & D1 limits: bounded CTE statements, <= 90 KB, <= 80 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
+test("D1 limits & materialized CTEs: <= 90 KB, <= 50 SELECTs, <= 5 compound terms, and warm rounds <= 2", async () => {
   await warmIsolate();
 
   for (const sentence of AUX_SENTENCES) {
@@ -288,13 +288,14 @@ test("dedup & D1 limits: bounded CTE statements, <= 90 KB, <= 80 SELECTs, <= 5 c
 
       const ahead = wave.captured.filter((c) => c.sql.startsWith("SELECT * FROM (WITH "));
       assert.ok(ahead.length > 0);
-      const withWords = ahead.filter((c) => c.sql.includes("__words(value) AS MATERIALIZED"));
-      assert.ok(withWords.length <= 6, `too many __words CTE statements (${withWords.length}) for "${sentence}" «${word.text}»`);
-
       for (const stmt of ahead) {
-        assert.ok(stmt.sql.length <= MAX_GROUP_SQL_BYTES, `statement exceeded ${MAX_GROUP_SQL_BYTES} B: ${stmt.sql.length}`);
+        const wordsDefs = (stmt.sql.match(/__words\(value\) AS MATERIALIZED/g) ?? []).length;
+        assert.ok(wordsDefs <= 1, `expected at most 1 __words CTE definition per statement, got ${wordsDefs}`);
+        assert.ok(stmt.sql.length <= MAX_STATEMENT_SQL_BYTES, `statement exceeded ${MAX_STATEMENT_SQL_BYTES} B: ${stmt.sql.length}`);
         const selectCount = (stmt.sql.match(/\bSELECT\b/gi) ?? []).length;
-        assert.ok(selectCount <= MAX_GROUP_SELECTS, `statement exceeded ${MAX_GROUP_SELECTS} SELECTs: ${selectCount}`);
+        // Live Cloudflare D1 tripped aheadBroken on G2's 80-SELECT packed CTEs (t002);
+        // PR #944 topped out at 63 SELECTs and Option P stays <= 50 (measured max 36).
+        assert.ok(selectCount <= 50, `statement exceeded D1-safe 50 SELECTs: ${selectCount}`);
         const compound = maxCompoundTerms(stmt.sql);
         assert.ok(compound <= 5, `compound query exceeded D1 limit of 5 terms: ${compound}`);
       }
