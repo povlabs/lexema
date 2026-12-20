@@ -33,4 +33,11 @@ Ticket `lexema-tap-row-scans`, PR #945, phase 1 (it→it), ranker `r0-1`. Follow
 - **Attempt 1 (`cc25975`, G2 cap 80):** **FAIL** — 198 / 430 / 2,308 ms, 0/800 `503`s; live D1 tripped `aheadBroken` (42.8% `candidates > 10 ms`).
 - **Attempt 2 (`c3f132f`, Option P):** **FAIL (by 1 ms p50)** — combined 150 / 311 / 1,338 ms, warm 149 / 307 / 1,338 ms, cold 152 / 316 / 956 ms, 0/800 `503`s, **0 `aheadBroken`** (7.5% `candidates > 10 ms`), D1 `rowsRead` −38% (~12.5k/tap), avg batch 18.8 ms, avg batch response 68.8 KB.
 - **Attempt 3 (`9a77779`, G2-Safe cap 45):** **FAIL** — 170 / 391 / 1,728 ms; live D1 tripped `aheadBroken` (42.9% `candidates > 10 ms`), proving G2's packed `json_group_array` multi-subquery CTEs are incompatible with live D1.
-- **Attempt 4 (Option P + 1-char aliases, current HEAD):** **ready for Chief's EU throwaway-Worker re-bench** once CI is green.
+- **Attempt 4 (`8029506`, Option P + 1-char aliases): PASS** (2026-12-20 04:19–04:22 CET, FRA→FRA, gate `< 150 / < 400 ms`):
+  - Combined (800 calls): **144 ms p50 / 290 ms p95 / 1,605 ms max** (PR #944: 138 / 339 / 2,087 ms; `c3f132f`: 150 / 311 / 1,338 ms).
+  - Warm (600): **141 / 292 / 775 ms**. Cold (200): **155 / 270 / 1,605 ms**.
+  - HTTP: **800/800 `200`, 0 `503`s** (PR #944 had 34 cold `503`s).
+  - `server-timing` combined p50 / p95 / max: `span` 87 / 185 / 1,535 ms (PR #944: 83 / 241 / 2,032 ms), `candidates` 0 / 18 / 189 ms, `tagger` and `rank` 0 / 0 / 0.
+  - `candidates > 10 ms`: **7.5% (60/800)**, steady at 16 / 14 / 17 / 13 across passes 0–3, so read-ahead never fell back (`aheadBroken` did not trip).
+  - D1 GraphQL Analytics (`lexema-dictionary`, 03:19–03:22 UTC, as read by Chief): avg batch **21.6 ms / 62.3 KB** (down from 68.8 KB on `c3f132f`). **Sampling caveat:** Analytics recorded only 555 batches for the 800-tap window (7,956 `readQueries`, 5.66M `rowsRead`), so those totals are sampled/approximate. The exact row reduction comes from `c3f132f`'s full-window D1 reading (~12.5k rows/tap, −38% vs PR #944) and the local exact SQLite counts (−54.4% mean / −97.0% max); 1-char aliases do not change rows read.
+  - Cleanup (confirmed by Chief): `lexema-tap-p1-throwaway` deleted (404), temporary preview key revoked, production `lexema-web` and D1 `read_replication` untouched.
